@@ -11,12 +11,12 @@ import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
 import {
-  CACHEABLE_PATHS,
   CONFIG_DIR,
   MAX_HTML_BUFFER_BYTES,
   STATIC_CACHE_TTL_MS,
   TCP_KEEPALIVE_MS,
   UNARY_RPC_COMPRESS_LIMIT,
+  isCacheableStaticPath,
 } from './lib/constants.mjs';
 import {
   buildH2UpstreamHeaders,
@@ -225,7 +225,7 @@ async function main() {
           return;
         }
 
-        if ((req.method === 'GET' || req.method === 'HEAD') && CACHEABLE_PATHS.has(pathname)) {
+        if ((req.method === 'GET' || req.method === 'HEAD') && isCacheableStaticPath(pathname)) {
           const cached = upstream.getCachedStatic(pathname);
           if (cached) {
             if (Date.now() - cached.checkedAt >= STATIC_CACHE_TTL_MS) {
@@ -317,7 +317,7 @@ async function main() {
               link: [
                 `<${hintUrl('/compiled_tailwind.css')}>; rel=preload; as=style`,
                 `<${hintUrl('/jetbox.css')}>; rel=preload; as=style`,
-                `<${hintUrl('/main.js')}>; rel=preload; as=script`,
+                `<${hintUrl('/main.js')}>; rel=preload; as=script; fetchpriority=high`,
               ],
             });
           } catch {
@@ -630,6 +630,7 @@ async function main() {
     opts,
     getActivePort: () => activePort,
     getTargetPort: upstream.getTargetPort,
+    getTargetInfo: upstream.getTargetInfo,
     invalidateTargetCache: upstream.invalidateTargetCache,
   });
 

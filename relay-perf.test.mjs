@@ -9,6 +9,7 @@ import vm from 'node:vm';
 
 import { createFastUsageReader, injectMobileHead, shouldPatchSpaHtml } from './agy-web-relay.mjs';
 import { createConvoSnapshotCache } from './lib/convo-snapshot.mjs';
+import { getDiskCacheKey, pruneStaleDiskCache } from './lib/static-cache.mjs';
 import { MOBILE_CSS, MOBILE_JS, SW_JS } from './mobile-assets.mjs';
 import { createWebPushManager } from './web-push.mjs';
 import { deflateWsPayload, inflateWsPayload } from './ws-deflate-bridge.mjs';
@@ -764,7 +765,7 @@ test('MOBILE_JS cold-boot prefetch, 0ms snapshot delivery, AGY_CSRF_UPDATED, and
     visHandler();
     assert.ok(earlyNative.sent.some((s) => s.includes('"type":"ping"') && s.includes('__agy_probe_')));
     assert.equal(nativeSockets.length, 2); // standby socket prewarmed in parallel
-    await new Promise((r) => setTimeout(r, 260));
+    await new Promise((r) => setTimeout(r, 660));
     assert.equal(closedCount, 0);
     assert.equal(sock.readyState, 1);
     const hotDonor = nativeSockets[1];
@@ -1595,6 +1596,8 @@ test('MOBILE_JS /c/<uuid> prioritizes StreamAgentStateUpdates, adopts convo pref
       payload: { conversationId: cid, initialStepsPageBounds: { startIndex: -50 } },
     }));
     assert.equal(earlyRaw.sent.length, sentBefore);
+    // Let 0ms microtask deliver cached IDB pre-paint before live network frame arrives
+    await Promise.resolve();
 
     // Prefetch frame arrives -> rewritten to real-c1 AND flushes deferred JetboxSubscribeToSummaries
     earlyRaw.onmessage(new MessageEvent('message', {
@@ -1638,13 +1641,17 @@ test('MOBILE_JS /c/<uuid> prioritizes StreamAgentStateUpdates, adopts convo pref
   }
 });
 
-test('injectMobileHead places inline mobile script early and mobile CSS after upstream inline styles', () => {
+test('injectMobileHead places inline mobile script early, mobile CSS after upstream inline styles, and sets fetchpriority', () => {
   const html =
     '<!doctype html><html><head><script>window.__APP_CONFIG__ = {"csrfToken":"abc"};</script>' +
     '<link rel="stylesheet" href="/jetbox.css" />' +
     '<style>html, body, #root { height: 100%; background-color: transparent; }</style>' +
-    '<script src="/main.js"></script></head><body></body></html>';
-  const patched = injectMobileHead(html, { '/jetbox.css': 'v1', '/main.js': 'v2' }, { css: '#root{height:var(--agy-vvh,100dvh)}', js: 'console.log(1);' });
+    '</head><body><script defer src="/prism_bundle.js"></script><script src="/main.js"></script></body></html>';
+  const patched = injectMobileHead(
+    html,
+    { '/jetbox.css': 'v1', '/main.js': 'v2', '/prism_bundle.js': 'v3' },
+    { css: '#root{height:var(--agy-vvh,100dvh)}', js: 'console.log(1);' },
+  );
   const cfgIdx = patched.indexOf('window.__APP_CONFIG__');
   const mobileJsIdx = patched.indexOf('<script data-agy-relay="mobile-js">');
   const cssLinkIdx = patched.indexOf('<link rel="stylesheet" href="/jetbox.css?v=v1"');
@@ -1653,6 +1660,9 @@ test('injectMobileHead places inline mobile script early and mobile CSS after up
   assert.ok(cfgIdx > 0 && mobileJsIdx > cfgIdx, 'mobile-js should appear after __APP_CONFIG__');
   assert.ok(cssLinkIdx > mobileJsIdx, 'mobile-js should appear before blocking jetbox.css stylesheet');
   assert.ok(mobileCssIdx > upstreamStyleIdx, 'mobile-css should appear after upstream inline <style> so #root/--agy-vvh overrides win');
+  assert.ok(patched.includes('<link rel="preload" as="script" href="/main.js?v=v2" fetchpriority="high" />'));
+  assert.ok(patched.includes('<script fetchpriority="high" src="/main.js?v=v2"></script>'));
+  assert.ok(patched.includes('<script fetchpriority="low" defer src="/prism_bundle.js?v=v3"></script>'));
 });
 
 test('ws-deflate-bridge pooled deflateWsPayload and inflateWsPayload roundtrip concurrently across sizes', async () => {
@@ -2248,8 +2258,8 @@ test('MOBILE_JS waits for slow connecting standby socket and hot-swaps on open i
         this.readyState = 0;
         this.sent = [];
         nativeSockets.push(this);
-        // First socket opens immediately; standby socket opens slowly at 320ms (> 200ms probe timeout)
-        const delay = nativeSockets.length === 1 ? 5 : 320;
+        // First socket opens immediately; standby socket opens slowly at 720ms (> 600ms probe timeout)
+        const delay = nativeSockets.length === 1 ? 5 : 720;
         trackTimeout(() => {
           if (this.readyState !== 0) return;
           this.readyState = 1;
@@ -2332,12 +2342,12 @@ test('MOBILE_JS waits for slow connecting standby socket and hot-swaps on open i
     sandbox.document.visibilityState = 'visible';
     vis();
 
-    // At 240ms (> 200ms probe timeout, < 320ms standby open): active socket must NOT be killed prematurely!
-    await new Promise((r) => setTimeout(r, 240));
+    // At 640ms (> 600ms probe timeout, < 720ms standby open): active socket must NOT be killed prematurely!
+    await new Promise((r) => setTimeout(r, 640));
     assert.equal(closedCount, 0);
     assert.equal(sock.readyState, 1);
 
-    // At 360ms (after standby opens at 320ms): standby hot-swaps seamlessly and replays real-slow!
+    // At 770ms (after standby opens at 720ms): standby hot-swaps seamlessly and replays real-slow!
     await new Promise((r) => setTimeout(r, 130));
     assert.equal(closedCount, 0);
     assert.equal(sock.readyState, 1);
@@ -2395,6 +2405,1222 @@ test('MOBILE_JS nativeNotifications.send skips duplicate local notification when
   await sandbox.nativeNotifications.send({ title: 'Antigravity', body: 'Done', payload: { cascadeId: 'cid-1' } });
   assert.equal(shown.length, 1, 'should still deliver local notification when Web Push is not subscribed');
 });
+
+test('pruneStaleDiskCache removes expired old-version files while keeping active and recent files', async () => {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agy-cache-prune-'));
+  try {
+    const activeKey = getDiskCacheKey('/main.js', 'W/"v2352"');
+    const staleKey = getDiskCacheKey('/main.js', 'W/"v2300"');
+    const recentKey = getDiskCacheKey('/jetbox.css', 'W/"v2351"');
+    const activeFile = path.join(dir, `${activeKey}.br`);
+    const staleFile = path.join(dir, `${staleKey}.br`);
+    const recentFile = path.join(dir, `${recentKey}.gz`);
+    const unrelatedFile = path.join(dir, 'notes.txt');
+
+    await Promise.all([
+      fs.promises.writeFile(activeFile, 'active'),
+      fs.promises.writeFile(staleFile, 'stale'),
+      fs.promises.writeFile(recentFile, 'recent'),
+      fs.promises.writeFile(unrelatedFile, 'keep'),
+    ]);
+    const oldTime = new Date(Date.now() - 10 * 60 * 1000);
+    await fs.promises.utimes(activeFile, oldTime, oldTime);
+    await fs.promises.utimes(staleFile, oldTime, oldTime);
+
+    const removed = await pruneStaleDiskCache([activeKey], { cacheDir: dir, maxAgeMs: 5 * 60 * 1000 });
+    assert.equal(removed, 1);
+    const remaining = (await fs.promises.readdir(dir)).sort();
+    assert.deepEqual(remaining, [path.basename(activeFile), path.basename(recentFile), 'notes.txt'].sort());
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('MOBILE_JS prefetches and adopts 2.35.2 blocking boot unary RPCs (GetLocalUserInfo, GetServerConfiguration, GetMendelFlags)', async () => {
+  const nativeSockets = [];
+  const timers = new Set();
+  const intervals = new Set();
+  const origSetTimeout = setTimeout;
+  const origSetInterval = setInterval;
+
+  class FakeNativeWebSocket extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      nativeSockets.push(this);
+      const t = origSetTimeout(() => {
+        this.readyState = 1;
+        const ev = new Event('open');
+        this.onopen?.(ev);
+        this.dispatchEvent(ev);
+      }, 5);
+      timers.add(t);
+    }
+    emitMessage(payload) {
+      const ev = new MessageEvent('message', { data: JSON.stringify(payload) });
+      this.onmessage?.(ev);
+      this.dispatchEvent(ev);
+    }
+    send(data) {
+      this.sent.push(String(data));
+    }
+    close() {
+      this.readyState = 3;
+      const ev = new CloseEvent('close', { code: 1000 });
+      this.onclose?.(ev);
+      this.dispatchEvent(ev);
+    }
+  }
+
+  try {
+    const sandbox = {
+      URL,
+      Event,
+      EventTarget,
+      MessageEvent,
+      CloseEvent,
+      Response,
+      TextEncoder,
+      TextDecoder,
+      setTimeout: (fn, ms, ...args) => {
+        const id = origSetTimeout(fn, ms, ...args);
+        timers.add(id);
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+        return clearTimeout(id);
+      },
+      setInterval: (fn, ms, ...args) => {
+        const id = origSetInterval(fn, ms, ...args);
+        intervals.add(id);
+        return id;
+      },
+      clearInterval: (id) => {
+        intervals.delete(id);
+        return clearInterval(id);
+      },
+      queueMicrotask,
+      Date,
+      WebSocket: FakeNativeWebSocket,
+      location: { protocol: 'https:', host: 'relay.example:8421', origin: 'https://relay.example:8421', href: 'https://relay.example:8421/', pathname: '/', search: '' },
+      __APP_CONFIG__: { csrfToken: 'csrf-2352' },
+      document: {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        documentElement: { style: {} },
+        head: { appendChild() {} },
+        body: null,
+        createElement: () => ({ setAttribute() {}, style: {} }),
+        getElementById: () => null,
+        addEventListener() {},
+      },
+      navigator: {},
+      localStorage: { length: 0, getItem: () => null, setItem() {}, removeItem() {}, key: () => null },
+      addEventListener() {},
+    };
+    sandbox.window = sandbox;
+    sandbox.top = sandbox;
+
+    vm.runInNewContext(MOBILE_JS, sandbox);
+    await new Promise((r) => origSetTimeout(r, 20));
+
+    assert.equal(nativeSockets.length, 1);
+    const early = nativeSockets[0];
+    assert.ok(early.sent.some((s) => s.includes('__agy_pre_local_user') && s.includes('/GetLocalUserInfo')));
+    assert.ok(early.sent.some((s) => s.includes('__agy_pre_srv_cfg') && s.includes('/GetServerConfiguration')));
+    assert.ok(early.sent.some((s) => s.includes('__agy_pre_mendel') && s.includes('/GetMendelFlags')));
+
+    // LocalUserInfo finishes BEFORE app calls it -> RAM instant reply (0 extra wire send)
+    early.emitMessage({ streamId: '__agy_pre_local_user', type: 'data', payload: { username: 'u1', homeDirUri: 'file:///home/u1' } });
+    early.emitMessage({ streamId: '__agy_pre_local_user', type: 'end', statusCode: 200 });
+
+    const sock = new sandbox.WebSocket('wss://relay.example:8421/connect-websocket');
+    const received = [];
+    sock.addEventListener('message', (ev) => received.push(JSON.parse(ev.data)));
+    await new Promise((r) => origSetTimeout(r, 10));
+
+    const sentBefore = early.sent.length;
+    sock.send(JSON.stringify({ streamId: 'app-local-1', type: 'start', procedure: '/exa.language_server_pb.LanguageServerService/GetLocalUserInfo', stream: false, payload: {} }));
+    // MendelFlags is still in-flight -> adopted without sending a duplicate request
+    sock.send(JSON.stringify({ streamId: 'app-mendel-1', type: 'start', procedure: '/exa.language_server_pb.LanguageServerService/GetMendelFlags', stream: false, payload: {} }));
+    assert.equal(early.sent.length, sentBefore, 'neither RAM-hit nor in-flight-adopted boot RPC should re-send over wire');
+
+    // Now MendelFlags prefetch completes -> forwarded under app-mendel-1
+    early.emitMessage({ streamId: '__agy_pre_mendel', type: 'data', payload: { experimentConfig: { experiments: [] } } });
+    early.emitMessage({ streamId: '__agy_pre_mendel', type: 'end', statusCode: 200 });
+
+    await new Promise((r) => origSetTimeout(r, 10));
+    assert.ok(received.some((m) => m.streamId === 'app-local-1' && m.type === 'data' && m.payload.username === 'u1'));
+    assert.ok(received.some((m) => m.streamId === 'app-mendel-1' && m.type === 'data' && Array.isArray(m.payload.experimentConfig.experiments)));
+
+    // Subsequent poll of GetMendelFlags goes live over wire (not stuck on boot cache)
+    sock.send(JSON.stringify({ streamId: 'app-mendel-2', type: 'start', procedure: '/exa.language_server_pb.LanguageServerService/GetMendelFlags', stream: false, payload: {} }));
+    assert.equal(early.sent.length, sentBefore + 1);
+    assert.ok(early.sent[early.sent.length - 1].includes('"streamId":"app-mendel-2"'));
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
+});
+
+test('MOBILE_JS rewrites RequestAgentStatePageUpdate subscriberId to adopted prefetch subscriberId for older messages', async () => {
+  const nativeSockets = [];
+  const timers = new Set();
+  const intervals = new Set();
+  const origSetTimeout = setTimeout;
+  const origSetInterval = setInterval;
+
+  class FakeNativeWebSocket extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      nativeSockets.push(this);
+      const t = origSetTimeout(() => {
+        this.readyState = 1;
+        const ev = new Event('open');
+        this.onopen?.(ev);
+        this.dispatchEvent(ev);
+      }, 5);
+      timers.add(t);
+    }
+    send(data) {
+      this.sent.push(String(data));
+    }
+    close() {
+      this.readyState = 3;
+      const ev = new CloseEvent('close', { code: 1000 });
+      this.onclose?.(ev);
+      this.dispatchEvent(ev);
+    }
+  }
+
+  try {
+    const cid = '11111111-2222-4333-8444-555555555555';
+    const sandbox = {
+      URL,
+      Event,
+      EventTarget,
+      MessageEvent,
+      CloseEvent,
+      Response,
+      TextEncoder,
+      TextDecoder,
+      setTimeout: (fn, ms, ...args) => {
+        const id = origSetTimeout(fn, ms, ...args);
+        timers.add(id);
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+        return clearTimeout(id);
+      },
+      setInterval: (fn, ms, ...args) => {
+        const id = origSetInterval(fn, ms, ...args);
+        intervals.add(id);
+        return id;
+      },
+      clearInterval: (id) => {
+        intervals.delete(id);
+        return clearInterval(id);
+      },
+      queueMicrotask,
+      Date,
+      WebSocket: FakeNativeWebSocket,
+      location: { protocol: 'https:', host: 'relay.example:8421', origin: 'https://relay.example:8421', href: `https://relay.example:8421/c/${cid}`, pathname: `/c/${cid}`, search: '' },
+      __APP_CONFIG__: { csrfToken: 'csrf-2352' },
+      document: {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        documentElement: { style: {} },
+        head: { appendChild() {} },
+        body: null,
+        createElement: () => ({ setAttribute() {}, style: {} }),
+        getElementById: () => null,
+        addEventListener() {},
+      },
+      navigator: {},
+      localStorage: { length: 0, getItem: () => null, setItem() {}, removeItem() {}, key: () => null },
+      addEventListener() {},
+    };
+    sandbox.window = sandbox;
+    sandbox.top = sandbox;
+
+    vm.runInNewContext(MOBILE_JS, sandbox);
+    await new Promise((r) => origSetTimeout(r, 20));
+
+    const early = nativeSockets[0];
+    const preFrame = early.sent.map((s) => JSON.parse(s)).find((m) => m.procedure?.includes('StreamAgentStateUpdates'));
+    assert.ok(preFrame && preFrame.streamId.startsWith('__agy_pre_'));
+
+    const sock = new sandbox.WebSocket('wss://relay.example:8421/connect-websocket');
+    await new Promise((r) => origSetTimeout(r, 10));
+
+    // App subscribes with its own subscriberId; relay adopts the prefetched stream
+    sock.send(JSON.stringify({
+      streamId: 'app-stream-1',
+      type: 'start',
+      procedure: '/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates',
+      stream: true,
+      payload: {
+        conversationId: cid,
+        subscriberId: 'app-sub-uuid',
+        initialStepsPageBounds: { startIndex: -50 },
+      },
+    }));
+
+    // App requests older messages using its own subscriberId -> must be rewritten to preFrame.streamId
+    sock.send(JSON.stringify({
+      streamId: 'app-page-1',
+      type: 'start',
+      procedure: '/exa.language_server_pb.LanguageServerService/RequestAgentStatePageUpdate',
+      stream: false,
+      payload: {
+        conversationId: cid,
+        subscriberId: 'app-sub-uuid',
+        stepPageBounds: { startIndex: -200 },
+      },
+    }));
+
+    const pageFrame = early.sent.map((s) => JSON.parse(s)).find((m) => m.streamId === 'app-page-1');
+    assert.ok(pageFrame, 'RequestAgentStatePageUpdate should be sent over wire');
+    assert.equal(pageFrame.payload.subscriberId, preFrame.streamId, 'subscriberId must be rewritten to adopted prefetch subscriberId');
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
+});
+
+test('MOBILE_JS WebTransport blackhole watchdog closes silent WT socket and persists cooldown for TCP fallback', async () => {
+  const timers = new Set();
+  const intervals = new Set();
+  const trackTimeout = (fn, ms = 0, ...args) => {
+    const scaled = ms >= 1000 ? Math.max(10, Math.round(ms / 50)) : ms;
+    const id = setTimeout(() => {
+      timers.delete(id);
+      fn(...args);
+    }, scaled);
+    timers.add(id);
+    return id;
+  };
+  const trackClearTimeout = (id) => {
+    timers.delete(id);
+    clearTimeout(id);
+  };
+  const trackInterval = (fn, ms, ...args) => {
+    const id = setInterval(fn, ms, ...args);
+    intervals.add(id);
+    return id;
+  };
+  const trackClearInterval = (id) => {
+    intervals.delete(id);
+    clearInterval(id);
+  };
+
+  try {
+    let wtConstructed = 0;
+    const nativeSockets = [];
+
+    class SilentBlackholeWebTransport {
+      constructor() {
+        wtConstructed++;
+        this.ready = Promise.resolve();
+        this.closed = new Promise(() => {});
+      }
+      async createBidirectionalStream() {
+        return {
+          writable: { getWriter: () => ({ write: async () => {}, close: async () => {} }) },
+          readable: { getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {} }) },
+        };
+      }
+      close() {}
+    }
+
+    class MockWS {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.sent = [];
+        nativeSockets.push(this);
+        trackTimeout(() => {
+          if (this.readyState !== 0) return;
+          this.readyState = 1;
+          this.onopen?.(new Event('open'));
+        }, 5);
+      }
+      send(d) { this.sent.push(d); }
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.onclose?.(new CloseEvent('close', { code: 1000, wasClean: true }));
+      }
+    }
+
+    const lsStore = new Map();
+    const sandbox = {
+      Date,
+      URL,
+      Event,
+      EventTarget,
+      MessageEvent,
+      CloseEvent,
+      Response,
+      TextEncoder,
+      TextDecoder,
+      DecompressionStream: globalThis.DecompressionStream,
+      WebTransport: SilentBlackholeWebTransport,
+      WebSocket: MockWS,
+      setTimeout: trackTimeout,
+      clearTimeout: trackClearTimeout,
+      setInterval: trackInterval,
+      clearInterval: trackClearInterval,
+      queueMicrotask,
+      console,
+      fetch: async () => new Response('{}', { status: 200 }),
+      __APP_CONFIG__: { csrfToken: 'csrf-wt-bh' },
+      location: { protocol: 'https:', host: 'relay.example:8421', origin: 'https://relay.example:8421', href: 'https://relay.example:8421/', pathname: '/', search: '', assign() {}, reload() {} },
+      document: {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        documentElement: { style: { setProperty() {}, removeProperty() {} } },
+        head: { appendChild() {} },
+        body: null,
+        addEventListener() {},
+        getElementById: () => null,
+        createElement: () => ({ setAttribute() {}, append() {} }),
+      },
+      navigator: { userAgent: 'Mozilla/5.0 Android Chrome' },
+      localStorage: {
+        get length() { return lsStore.size; },
+        getItem: (k) => (lsStore.has(k) ? lsStore.get(k) : null),
+        setItem: (k, v) => lsStore.set(k, String(v)),
+        removeItem: (k) => lsStore.delete(k),
+        key: (i) => Array.from(lsStore.keys())[i] ?? null,
+      },
+      addEventListener() {},
+      matchMedia: () => ({ matches: false }),
+    };
+    sandbox.window = sandbox;
+    sandbox.top = sandbox;
+
+    vm.runInNewContext(MOBILE_JS, sandbox);
+    const sock = new sandbox.WebSocket('wss://relay.example:8421/connect-websocket');
+    let closeReason = '';
+    sock.addEventListener('open', () => {
+      sock.send(JSON.stringify({
+        streamId: 'app-boot-1',
+        type: 'start',
+        procedure: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+        stream: false,
+        payload: {},
+      }));
+    });
+    sock.addEventListener('close', (ev) => { closeReason = ev.reason || ''; });
+
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(wtConstructed, 1);
+    assert.equal(sock.readyState, 3, 'silent WT socket must be closed by blackhole watchdog');
+    assert.equal(closeReason, 'wt-blackhole-timeout');
+    assert.equal(sandbox.__agyWtDisabled, true);
+    assert.ok(Array.from(lsStore.values()).some((v) => Number(v) > Date.now()), 'WT cooldown must be persisted');
+
+    // Reconnect after WT blackhole must skip WebTransport and go straight to NativeWebSocket (TCP)
+    const sock2 = new sandbox.WebSocket('wss://relay.example:8421/connect-websocket');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(wtConstructed, 1, 'must not retry WebTransport while cooldown is active');
+    assert.equal(sock2.readyState, 1);
+    assert.equal(sandbox.__agyActiveTransport, 'websocket-tcp');
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
+});
+
+test('Antigravity 2.36.0: /symbols-icons static cache helpers, SW caching, boot RPCs, and push banner offset', async () => {
+  const { isCacheableStaticPath, isLongLivedStaticPath } = await import('./lib/constants.mjs');
+
+  assert.equal(isCacheableStaticPath('/main.js'), true);
+  assert.equal(isCacheableStaticPath('/symbols-icons/icons/files/yaml.svg'), true);
+  assert.equal(isCacheableStaticPath('/symbols-icons/icons/files/python.svg'), true);
+  assert.equal(isCacheableStaticPath('/symbols-icons/../secret.svg'), false);
+  assert.equal(isCacheableStaticPath('/symbols-icons/icons/files/readme.html'), false);
+  assert.equal(isCacheableStaticPath('/c/eee9a10b-8da1-4af8-94b3-c7b31d93551a'), false);
+  assert.equal(isLongLivedStaticPath('/symbols-icons/icons/files/yaml.svg'), true);
+  assert.equal(isLongLivedStaticPath('/main.js'), false);
+
+  // SW intercepts /symbols-icons/*.svg, caches image/svg+xml, and ignores text/html SPA fallbacks
+  const cacheStores = new Map();
+  const openCache = async (name) => {
+    let map = cacheStores.get(name);
+    if (!map) {
+      map = new Map();
+      cacheStores.set(name, map);
+    }
+    return {
+      match: async (k) => map.get(typeof k === 'string' ? k : k?.url) || undefined,
+      put: async (k, v) => { map.set(typeof k === 'string' ? k : k?.url, v); },
+      delete: async (k) => {
+        if (typeof k === 'string') return map.delete(k);
+        if (k?.url) {
+          const parsed = new URL(k.url, 'https://relay.example:8421');
+          return map.delete(parsed.pathname + parsed.search) || map.delete(k.url);
+        }
+        return false;
+      },
+      keys: async () => Array.from(map.keys()).map((u) => ({ url: new URL(u, 'https://relay.example:8421').toString() })),
+    };
+  };
+  const listeners = new Map();
+  const swSandbox = {
+    self: null,
+    location: { origin: 'https://relay.example:8421' },
+    URL,
+    Headers,
+    Response,
+    AbortController,
+    caches: {
+      open: openCache,
+      keys: async () => Array.from(cacheStores.keys()),
+      delete: async (k) => cacheStores.delete(k),
+    },
+    fetch: async (url) => {
+      if (String(url).includes('missing.svg')) {
+        return new Response('<!doctype html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      return new Response('<svg/>', { status: 200, headers: { 'content-type': 'image/svg+xml', etag: '"svg-1"' } });
+    },
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    setTimeout,
+    clearTimeout,
+  };
+  swSandbox.self = swSandbox;
+  vm.runInNewContext(SW_JS, swSandbox);
+  const onFetch = listeners.get('fetch');
+
+  let svgRespPromise = null;
+  onFetch({
+    request: { method: 'GET', mode: 'cors', url: 'https://relay.example:8421/symbols-icons/icons/files/yaml.svg' },
+    respondWith: (p) => { svgRespPromise = p; },
+    waitUntil: () => {},
+  });
+  assert.ok(svgRespPromise, 'SW must intercept /symbols-icons/*.svg');
+  const svgResp = await svgRespPromise;
+  assert.equal(svgResp.status, 200);
+  const shellStore = cacheStores.get('agy-relay-shell-v16');
+  assert.ok(shellStore?.has('/symbols-icons/icons/files/yaml.svg'), 'valid SVG icon must be cached in SW');
+
+  let htmlRespPromise = null;
+  onFetch({
+    request: { method: 'GET', mode: 'cors', url: 'https://relay.example:8421/symbols-icons/icons/files/missing.svg' },
+    respondWith: (p) => { htmlRespPromise = p; },
+    waitUntil: () => {},
+  });
+  await htmlRespPromise;
+  assert.equal(shellStore?.has('/symbols-icons/icons/files/missing.svg'), false, 'HTML fallback must not be cached as SVG');
+
+  // MOBILE_JS prefetches 2.36.0 boot RPCs and no longer prefetches obsolete GetWorkspaceInfos
+  assert.ok(MOBILE_JS.includes('/exa.language_server_pb.LanguageServerService/ListProjects'));
+  assert.ok(MOBILE_JS.includes('/exa.language_server_pb.LanguageServerService/HasAuthToken'));
+  assert.ok(MOBILE_JS.includes('/exa.language_server_pb.LanguageServerService/GetAuthStatus'));
+  assert.ok(MOBILE_JS.includes('/exa.language_server_pb.LanguageServerService/FetchAdminControls'));
+  assert.equal(MOBILE_JS.includes('/GetWorkspaceInfos'), false);
+
+  // Push banner sits below mobile header bar
+  assert.match(MOBILE_CSS, /#agy-relay-push-banner\s*\{[^}]*top:\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*48px\)/);
+});
+
+test('Antigravity 2.39.0: caches worker/page bundles, guards text/html fallback, and handles ?v=dev', async () => {
+  const { isCacheableStaticPath, isLongLivedStaticPath } = await import('./lib/constants.mjs');
+
+  for (const p of [
+    '/workers/shiki_worker.js',
+    '/diff_worker.js',
+    '/page_agent_bundle.js',
+    '/page_facade_bundle.js',
+  ]) {
+    assert.equal(isCacheableStaticPath(p), true, `${p} should be cacheable`);
+    assert.equal(isLongLivedStaticPath(p), false, `${p} should not be marked long-lived`);
+  }
+
+  const cacheStores = new Map();
+  const openCache = async (name) => {
+    let map = cacheStores.get(name);
+    if (!map) {
+      map = new Map();
+      cacheStores.set(name, map);
+    }
+    return {
+      match: async (k) => map.get(typeof k === 'string' ? k : k?.url) || undefined,
+      put: async (k, v) => { map.set(typeof k === 'string' ? k : k?.url, v); },
+      delete: async (k) => {
+        if (typeof k === 'string') return map.delete(k);
+        if (k?.url) {
+          const parsed = new URL(k.url, 'https://relay.example:8421');
+          return map.delete(parsed.pathname + parsed.search) || map.delete(k.url);
+        }
+        return false;
+      },
+      keys: async () => Array.from(map.keys()).map((u) => ({ url: new URL(u, 'https://relay.example:8421').toString() })),
+    };
+  };
+  await openCache('agy-relay-assets-v1').then((c) =>
+    c.put('/workers/shiki_worker.js?v=2.38.0', new Response('old', { status: 200 })),
+  );
+
+  const listeners = new Map();
+  const pendingWaitUntil = [];
+  const networkHits = [];
+  const swSandbox = {
+    self: null,
+    location: { origin: 'https://relay.example:8421' },
+    URL,
+    Headers,
+    Response,
+    AbortController,
+    caches: {
+      open: openCache,
+      keys: async () => Array.from(cacheStores.keys()),
+      delete: async (k) => cacheStores.delete(k),
+    },
+    fetch: async (reqOrUrl) => {
+      const u = typeof reqOrUrl === 'string' ? reqOrUrl : reqOrUrl?.url;
+      networkHits.push(u);
+      if (String(u).includes('page_agent_bundle.js')) {
+        return new Response('<!doctype html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      return new Response('console.log("worker");', {
+        status: 200,
+        headers: { 'content-type': 'text/javascript; charset=utf-8', etag: '"w-239"' },
+      });
+    },
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    setTimeout,
+    clearTimeout,
+  };
+  swSandbox.self = swSandbox;
+  vm.runInNewContext(SW_JS, swSandbox);
+  const onFetch = listeners.get('fetch');
+
+  const dispatchFetch = async (url) => {
+    let respPromise = null;
+    onFetch({
+      request: { method: 'GET', mode: 'cors', url },
+      respondWith: (p) => { respPromise = p; },
+      waitUntil: (p) => { pendingWaitUntil.push(Promise.resolve(p).catch(() => {})); },
+    });
+    assert.ok(respPromise, `SW must intercept ${url}`);
+    return respPromise;
+  };
+
+  // 1. Versioned worker bundle caches in ASSET_CACHE_NAME and prunes older version
+  const firstShiki = await dispatchFetch('https://relay.example:8421/workers/shiki_worker.js?v=2.39.0');
+  assert.equal(firstShiki.status, 200);
+  await Promise.all(pendingWaitUntil.splice(0));
+  const assetStore = cacheStores.get('agy-relay-assets-v1');
+  assert.ok(assetStore?.has('/workers/shiki_worker.js?v=2.39.0'));
+  assert.equal(assetStore?.has('/workers/shiki_worker.js?v=2.38.0'), false);
+
+  // 2. Subsequent hit is served from assetStore without network call
+  const hitsBeforeSecond = networkHits.length;
+  const secondShiki = await dispatchFetch('https://relay.example:8421/workers/shiki_worker.js?v=2.39.0');
+  assert.equal(secondShiki.status, 200);
+  assert.equal(networkHits.length, hitsBeforeSecond);
+
+  // 3. Versioned asset returning text/html SPA fallback must NOT be cached
+  const htmlFallback = await dispatchFetch('https://relay.example:8421/page_agent_bundle.js?v=2.39.0');
+  assert.equal(htmlFallback.status, 200);
+  await Promise.all(pendingWaitUntil.splice(0));
+  assert.equal(assetStore?.has('/page_agent_bundle.js?v=2.39.0'), false);
+
+  // 4. ?v=dev routes through ETag revalidation shell cache rather than ASSET_CACHE_NAME
+  const devResp = await dispatchFetch('https://relay.example:8421/diff_worker.js?v=dev');
+  assert.equal(devResp.status, 200);
+  await Promise.all(pendingWaitUntil.splice(0));
+  assert.equal(assetStore?.has('/diff_worker.js?v=dev'), false);
+  const shellStore = cacheStores.get('agy-relay-shell-v16');
+  assert.ok(shellStore?.has('/diff_worker.js'));
+
+  // 5. injectMobileHead preserves 2.39.0 anti-flash colorScheme script and places mobile CSS after upstream inline styles
+  const html239 =
+    '<!doctype html><html lang="en"><head>' +
+    '<script>window.__APP_CONFIG__ = {"productName":"antigravity","csrfToken":"","appVersion":"2.39.0"};</script>' +
+    '<style>html,body,#root{height:100%;background-color:transparent;}</style>' +
+    '<script>(() => { document.documentElement.style.colorScheme = "dark"; })();</script>' +
+    '</head><body><div id="root"></div><script defer src="/prism_bundle.js"></script><script src="/main.js"></script></body></html>';
+  const patched = injectMobileHead(
+    html239,
+    { '/main.js': 'm1', '/prism_bundle.js': 'p1' },
+    { css: '#root{height:100dvh;}', js: MOBILE_JS },
+  );
+  assert.ok(patched.includes('document.documentElement.style.colorScheme = "dark";'));
+  const upstreamStyleIdx = patched.indexOf('background-color:transparent');
+  const mobileCssIdx = patched.indexOf('data-agy-relay="mobile-css"');
+  assert.ok(upstreamStyleIdx !== -1 && mobileCssIdx > upstreamStyleIdx);
+});
+
+test('MOBILE_JS prevents ghost queued messages across cached snapshots, late replays, notification IDB pushes, and hot-swap', async () => {
+  const timers = new Set();
+  const intervals = new Set();
+  const origSetTimeout = setTimeout;
+  const origSetInterval = setInterval;
+  let nowOffset = 0;
+  const FakeDate = class extends Date {
+    static now() {
+      return Date.now() + nowOffset;
+    }
+  };
+  const trackTimeout = (fn, ms, ...args) => {
+    const id = origSetTimeout(() => {
+      timers.delete(id);
+      fn(...args);
+    }, ms);
+    timers.add(id);
+    return id;
+  };
+  const trackClearTimeout = (id) => {
+    timers.delete(id);
+    clearTimeout(id);
+  };
+  const trackInterval = (fn, ms, ...args) => {
+    const id = origSetInterval(fn, ms, ...args);
+    intervals.add(id);
+    return id;
+  };
+  const trackClearInterval = (id) => {
+    intervals.delete(id);
+    clearInterval(id);
+  };
+
+  const cid = '99999999-2222-4333-8444-555555555555';
+  const idbData = new Map([
+    [
+      `convo:${cid}`,
+      {
+        key: `convo:${cid}`,
+        data: {
+          cascadeId: cid,
+          steps: [{ id: 's-old', text: 'queued word inside step text' }],
+          queuedMessages: [{ id: 'q-stale', text: 'already sent message' }],
+          update: { mainTrajectoryUpdate: { steps: [{ id: 's-old' }] }, queuedUserInputs: [{ text: 'already sent' }] },
+        },
+        updatedAt: Date.now() - 5000,
+      },
+    ],
+  ]);
+  const makeReq = (fn) => {
+    const req = { result: null, onsuccess: null, onerror: null };
+    queueMicrotask(() => {
+      req.result = fn();
+      req.onsuccess?.();
+    });
+    return req;
+  };
+  const fakeDb = {
+    objectStoreNames: { contains: () => true },
+    transaction: () => {
+      const tx = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        objectStore: () => ({
+          get: (k) => makeReq(() => idbData.get(k)),
+          put: (rec) => {
+            idbData.set(rec.key, rec);
+            queueMicrotask(() => tx.oncomplete?.());
+          },
+          delete: (k) => {
+            idbData.delete(k);
+            queueMicrotask(() => tx.oncomplete?.());
+          },
+          getAllKeys: () => makeReq(() => Array.from(idbData.keys())),
+        }),
+      };
+      return tx;
+    },
+  };
+  const fakeIndexedDB = {
+    open: () => {
+      const req = { result: fakeDb, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  };
+
+  const sockets = [];
+  class FakeWS extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      sockets.push(this);
+      trackTimeout(() => {
+        if (this.readyState !== 0) return;
+        this.readyState = 1;
+        this.onopen?.(new Event('open'));
+      }, 5);
+    }
+    send(d) {
+      this.sent.push(String(d));
+    }
+    close(code = 1000, reason = '') {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.(new CloseEvent('close', { code, reason, wasClean: true }));
+    }
+  }
+
+  const docListeners = new Map();
+  let swMsgListener = null;
+  const sandbox = {
+    URL,
+    Date: FakeDate,
+    Event,
+    EventTarget,
+    MessageEvent,
+    CloseEvent,
+    Response,
+    TextEncoder,
+    TextDecoder,
+    indexedDB: fakeIndexedDB,
+    setTimeout: trackTimeout,
+    clearTimeout: trackClearTimeout,
+    setInterval: trackInterval,
+    clearInterval: trackClearInterval,
+    queueMicrotask,
+    WebSocket: FakeWS,
+    fetch: async () => new Response('{}', { status: 200 }),
+    __APP_CONFIG__: { csrfToken: 'csrf-q-test' },
+    location: {
+      protocol: 'https:',
+      host: 'relay.example:8421',
+      origin: 'https://relay.example:8421',
+      href: `https://relay.example:8421/c/${cid}`,
+      pathname: `/c/${cid}`,
+      search: '',
+      assign() {},
+    },
+    document: {
+      readyState: 'complete',
+      visibilityState: 'visible',
+      documentElement: { style: { setProperty() {}, removeProperty() {} } },
+      head: { appendChild() {} },
+      body: null,
+      createElement: () => ({ setAttribute() {}, style: {}, append() {} }),
+      getElementById: () => null,
+      querySelector: () => null,
+      addEventListener: (t, fn) => docListeners.set(t, fn),
+    },
+    navigator: {
+      serviceWorker: {
+        register: () => Promise.resolve(),
+        addEventListener: (t, fn) => {
+          if (t === 'message') swMsgListener = fn;
+        },
+      },
+    },
+    localStorage: { length: 0, getItem: () => null, setItem() {}, removeItem() {}, key: () => null },
+    addEventListener() {},
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+
+  try {
+    vm.runInNewContext(MOBILE_JS, sandbox);
+    await new Promise((r) => origSetTimeout(r, 20));
+
+    const earlyRaw = sockets[0];
+    const sock = new sandbox.WebSocket('wss://relay.example:8421/connect-websocket');
+    const msgs = [];
+    sock.addEventListener('message', (ev) => msgs.push(JSON.parse(ev.data)));
+
+    // 1. Boot cached replay strips queuedMessages & nested queuedUserInputs while keeping steps intact
+    sock.send(
+      JSON.stringify({
+        streamId: 's-1',
+        type: 'start',
+        procedure: '/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates',
+        stream: true,
+        payload: { conversationId: cid, initialStepsPageBounds: { startIndex: -50 } },
+      }),
+    );
+    await Promise.resolve();
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].payload.steps[0].id, 's-old');
+    assert.equal(msgs[0].payload.queuedMessages, undefined, 'top-level queuedMessages must be stripped from cached replay');
+    assert.equal(
+      msgs[0].payload.update?.queuedUserInputs,
+      undefined,
+      'nested queuedUserInputs must be stripped from cached replay',
+    );
+
+    // 2. Live Frame 1 arrives WITH a live queued message -> delivered intact to app, stripped in cache
+    earlyRaw.onmessage(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          streamId: '__agy_pre_1',
+          type: 'data',
+          payload: {
+            cascadeId: cid,
+            steps: [{ id: 's-live-1' }],
+            queuedMessages: [{ id: 'q-live', text: 'currently queued' }],
+          },
+        }),
+      }),
+    );
+    await new Promise((r) => origSetTimeout(r, 10));
+    const liveMsg1 = msgs.find((m) => m.payload?.steps?.[0]?.id === 's-live-1');
+    assert.ok(liveMsg1, 'live frame must be delivered');
+    assert.equal(liveMsg1.payload.queuedMessages.length, 1, 'live frame queuedMessages must not be mutated');
+
+    // 3. Stale IDB notification push (updatedAt older than lastLiveAt) must be ignored
+    const countBeforeOldNotif = msgs.length;
+    idbData.set(`convo:${cid}`, {
+      key: `convo:${cid}`,
+      data: { cascadeId: cid, steps: [{ id: 's-ancient' }], queuedMessages: [{ id: 'q-ancient' }] },
+      updatedAt: FakeDate.now() - 10_000,
+    });
+    swMsgListener?.({ data: { type: 'AGY_OPEN_CASCADE', cascadeId: cid, url: `/c/${cid}` } });
+    await new Promise((r) => origSetTimeout(r, 15));
+    assert.equal(
+      msgs.slice(countBeforeOldNotif).some((m) => m.payload?.steps?.[0]?.id === 's-ancient'),
+      false,
+      'stale IDB snapshot older than lastLiveAt must not overwrite open stream',
+    );
+
+    // 4. Live Frame 2 arrives (message dequeued) -> invalidates cached snapshot so re-subscribe won't replay stale Frame 1
+    earlyRaw.onmessage(
+      new MessageEvent('message', {
+        data: JSON.stringify({
+          streamId: '__agy_pre_1',
+          type: 'data',
+          payload: { cascadeId: cid, steps: [{ id: 's-live-1' }, { id: 's-sent' }] },
+        }),
+      }),
+    );
+    await new Promise((r) => origSetTimeout(r, 10));
+    assert.equal(idbData.has(`convo:${cid}`), false, 'Frame 2 mutation must invalidate stale IDB snapshot');
+
+    // 5. Because stream had queued activity, stale socket probe must NOT silently hot-swap on same streamId;
+    //    it must close the stale socket and wake backoff timers so the app reconnects cleanly on standby!
+    let closedCount = 0;
+    sock.addEventListener('close', () => closedCount++);
+    let backoffWoke = false;
+    const visHandler = docListeners.get('visibilitychange');
+    sandbox.document.visibilityState = 'hidden';
+    visHandler();
+    nowOffset += 10_000;
+    sandbox.document.visibilityState = 'visible';
+    visHandler();
+    // Register a backoff timer once sock closes
+    sock.addEventListener('close', () => {
+      sandbox.setTimeout(() => {
+        backoffWoke = true;
+      }, 1000);
+    });
+    await new Promise((r) => origSetTimeout(r, 660));
+    assert.equal(closedCount, 1, 'stream with queued activity must close stale socket instead of silent hot-swap');
+    await new Promise((r) => origSetTimeout(r, 15));
+    assert.equal(backoffWoke, true, 'backoff timer must be woken immediately when standby socket is ready');
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
+});
+
+test('MOBILE_JS suppresses synthetic __agy_probe_ replies and enforces fallback WS connect timeout', async () => {
+  const timers = new Set();
+  const intervals = new Set();
+  const trackTimeout = (fn, ms = 0, ...args) => {
+    const scaled = ms >= 2000 ? Math.max(25, Math.round(ms / 100)) : ms;
+    const id = setTimeout(() => {
+      timers.delete(id);
+      fn(...args);
+    }, scaled);
+    timers.add(id);
+    return id;
+  };
+  const trackClearTimeout = (id) => {
+    timers.delete(id);
+    clearTimeout(id);
+  };
+  const trackInterval = (fn, ms, ...args) => {
+    const id = setInterval(fn, ms, ...args);
+    intervals.add(id);
+    return id;
+  };
+  const trackClearInterval = (id) => {
+    intervals.delete(id);
+    clearInterval(id);
+  };
+
+  try {
+    let hangNextWs = false;
+    const nativeSockets = [];
+    class MockWS {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.sent = [];
+        nativeSockets.push(this);
+        if (!hangNextWs) {
+          trackTimeout(() => {
+            if (this.readyState !== 0) return;
+            this.readyState = 1;
+            this.onopen?.(new Event('open'));
+          }, 5);
+        }
+      }
+      send(d) { this.sent.push(d); }
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.onclose?.(new CloseEvent('close', { code: 1000, wasClean: true }));
+      }
+    }
+
+    const sandbox = {
+      Date,
+      URL,
+      Event,
+      EventTarget,
+      MessageEvent,
+      CloseEvent,
+      Response,
+      TextEncoder,
+      TextDecoder,
+      WebSocket: MockWS,
+      setTimeout: trackTimeout,
+      clearTimeout: trackClearTimeout,
+      setInterval: trackInterval,
+      clearInterval: trackClearInterval,
+      queueMicrotask,
+      console,
+      fetch: async () => new Response('{}', { status: 200 }),
+      __APP_CONFIG__: { csrfToken: 'csrf-probe' },
+      location: { protocol: 'https:', host: 'relay.example:8421', origin: 'https://relay.example:8421', href: 'https://relay.example:8421/', pathname: '/', search: '', assign() {}, reload() {} },
+      document: {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        documentElement: { style: { setProperty() {}, removeProperty() {} } },
+        head: { appendChild() {} },
+        body: null,
+        addEventListener() {},
+        getElementById: () => null,
+        createElement: () => ({ setAttribute() {}, append() {} }),
+      },
+      navigator: { userAgent: 'Mozilla/5.0 Android Chrome' },
+      localStorage: { length: 0, getItem: () => null, setItem() {}, removeItem() {}, key: () => null },
+      addEventListener() {},
+      matchMedia: () => ({ matches: false }),
+    };
+    sandbox.window = sandbox;
+    sandbox.top = sandbox;
+
+    vm.runInNewContext(MOBILE_JS, sandbox);
+    const sock = new sandbox.WebSocket('wss://relay.example:8421/connect-websocket');
+    await new Promise((r) => setTimeout(r, 20));
+    const appMessages = [];
+    sock.onmessage = (ev) => appMessages.push(ev.data);
+
+    // Synthetic probe reply must be swallowed and NOT delivered to app onmessage
+    nativeSockets[0].onmessage(
+      new MessageEvent('message', { data: JSON.stringify({ streamId: '__agy_probe_1', type: 'pong' }) }),
+    );
+    nativeSockets[0].onmessage(
+      new MessageEvent('message', { data: JSON.stringify({ streamId: 'real-9', type: 'data', payload: { ok: true } }) }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(appMessages.length, 1);
+    assert.ok(appMessages[0].includes('"streamId":"real-9"'));
+
+    // Next WS hangs in CONNECTING: fallback connect timeout must close it with 'ws-connect-timeout'
+    hangNextWs = true;
+    const hungSock = new sandbox.WebSocket('wss://relay.example:8421/connect-websocket');
+    let closeReason = '';
+    hungSock.addEventListener('close', (ev) => { closeReason = ev.reason || ''; });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(hungSock.readyState, 3);
+    assert.equal(closeReason, 'ws-connect-timeout');
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
+});
+
+test('MOBILE_JS health retry continues past 5 failures, wakes control backoff on recovery, and listens to navigator.connection', async () => {
+  const timers = new Set();
+  const intervals = new Set();
+  const trackTimeout = (fn, ms = 0, ...args) => {
+    const scaled = ms >= 1000 ? Math.max(8, Math.round(ms / 500)) : Math.min(ms, 20);
+    const id = setTimeout(() => {
+      timers.delete(id);
+      fn(...args);
+    }, scaled);
+    timers.add(id);
+    return id;
+  };
+  const trackClearTimeout = (id) => {
+    timers.delete(id);
+    clearTimeout(id);
+  };
+  const trackInterval = (fn, ms, ...args) => {
+    const id = setInterval(fn, ms, ...args);
+    intervals.add(id);
+    return id;
+  };
+  const trackClearInterval = (id) => {
+    intervals.delete(id);
+    clearInterval(id);
+  };
+
+  try {
+    let healthCalls = 0;
+    const winListeners = new Map();
+    const connListeners = new Map();
+    const nativeSockets = [];
+
+    class MockWS {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.sent = [];
+        nativeSockets.push(this);
+        trackTimeout(() => {
+          if (this.readyState !== 0) return;
+          this.readyState = 1;
+          this.onopen?.(new Event('open'));
+        }, 5);
+      }
+      send(d) { this.sent.push(d); }
+      close() {
+        if (this.readyState === 3) return;
+        this.readyState = 3;
+        this.onclose?.(new CloseEvent('close', { code: 1000, wasClean: true }));
+      }
+    }
+
+    const sandbox = {
+      Date,
+      URL,
+      Event,
+      EventTarget,
+      MessageEvent,
+      CloseEvent,
+      Response,
+      TextEncoder,
+      TextDecoder,
+      WebSocket: MockWS,
+      setTimeout: trackTimeout,
+      clearTimeout: trackClearTimeout,
+      setInterval: trackInterval,
+      clearInterval: trackClearInterval,
+      queueMicrotask,
+      console,
+      fetch: async (url) => {
+        if (String(url).includes('/relay-health')) {
+          healthCalls++;
+          // Fail 7 times (> old 5-retry cap), then succeed on 8th call
+          if (healthCalls < 8) return new Response('down', { status: 503 });
+          return new Response('{"ok":true}', { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+      },
+      __APP_CONFIG__: { csrfToken: 'csrf-net' },
+      location: { protocol: 'https:', host: 'relay.example:8421', origin: 'https://relay.example:8421', href: 'https://relay.example:8421/', pathname: '/', search: '', assign() {}, reload() {} },
+      document: {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        documentElement: { style: { setProperty() {}, removeProperty() {} } },
+        head: { appendChild() {} },
+        body: null,
+        addEventListener() {},
+        getElementById: () => null,
+        createElement: () => ({ setAttribute() {}, append() {} }),
+      },
+      navigator: {
+        userAgent: 'Mozilla/5.0 Android Chrome',
+        connection: { addEventListener: (t, fn) => connListeners.set(t, fn) },
+      },
+      localStorage: { length: 0, getItem: () => null, setItem() {}, removeItem() {}, key: () => null },
+      addEventListener: (t, fn) => winListeners.set(t, fn),
+      matchMedia: () => ({ matches: false }),
+    };
+    sandbox.window = sandbox;
+    sandbox.top = sandbox;
+
+    vm.runInNewContext(MOBILE_JS, sandbox);
+    assert.equal(typeof connListeners.get('change'), 'function', 'must attach navigator.connection change listener');
+
+    // Trigger online event -> starts health retry loop; must keep retrying past 5 failures until 8th succeeds
+    winListeners.get('online')();
+    await new Promise((r) => setTimeout(r, 320));
+    assert.ok(healthCalls >= 8, `expected >= 8 health retries to recover, got ${healthCalls}`);
+
+    // Trigger network change -> should run another health check after debounce
+    const beforeChange = healthCalls;
+    connListeners.get('change')();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(healthCalls > beforeChange, 'navigator.connection change must trigger health check');
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+  }
+});
+
+test('attachWebSocketBridge aborts hung upstream 101 handshake after handshakeTimeoutMs', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { attachWebSocketBridge } = await import('./ws-deflate-bridge.mjs');
+
+  const clientSocket = new EventEmitter();
+  clientSocket.destroyed = false;
+  clientSocket.pause = () => {};
+  clientSocket.resume = () => {};
+  clientSocket.setNoDelay = () => {};
+
+  const upstreamSocket = new EventEmitter();
+  upstreamSocket.destroyed = false;
+  upstreamSocket.setNoDelay = () => {};
+  upstreamSocket.write = () => true;
+
+  let cleanedUp = 0;
+  attachWebSocketBridge({
+    req: { headers: { 'sec-websocket-extensions': 'permessage-deflate' } },
+    clientSocket,
+    upstreamSocket,
+    head: Buffer.alloc(0),
+    rawRequestHeaders: 'GET /connect-websocket HTTP/1.1\r\n\r\n',
+    handshakeTimeoutMs: 40,
+    onCleanup: () => { cleanedUp++; },
+  });
+
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(cleanedUp, 1, 'hung WS handshake must invoke onCleanup after timeout');
+});
+
+
+
+
 
 
 

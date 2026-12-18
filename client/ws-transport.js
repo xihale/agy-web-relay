@@ -1,3 +1,9 @@
+  const WT_COOLDOWN_MS = 15 * 60 * 1000;
+  const HAPPY_EYEBALLS_DELAY_MS = 250;
+  const WT_CONNECT_TIMEOUT_MS = 3000;
+  const WT_FIRST_MSG_TIMEOUT_MS = 4000;
+  const WS_FALLBACK_CONNECT_TIMEOUT_MS = 8000;
+
   /**
    * Builds the WebTransportWebSocket adapter with automatic Happy Eyeballs wss:// fallback.
    */
@@ -24,6 +30,9 @@
         this._fallbackFailed = false;
         this._happyEyeballsTimer = 0;
         this._wtTimeoutTimer = 0;
+        this._wtFirstMsgTimer = 0;
+        this._wsConnectTimer = 0;
+        this._hasInbound = false;
         this._writer = null;
         this._reader = null;
         this._sendChain = Promise.resolve();
@@ -64,6 +73,14 @@
           clearTimeout(this._wtTimeoutTimer);
           this._wtTimeoutTimer = 0;
         }
+        if (this._wtFirstMsgTimer) {
+          clearTimeout(this._wtFirstMsgTimer);
+          this._wtFirstMsgTimer = 0;
+        }
+        if (this._wsConnectTimer) {
+          clearTimeout(this._wsConnectTimer);
+          this._wsConnectTimer = 0;
+        }
       }
 
       _startFallbackWs() {
@@ -81,6 +98,20 @@
         }
         ws.binaryType = this.binaryType || 'arraybuffer';
         this._fallbackWs = ws;
+        if (!this._wsConnectTimer) {
+          this._wsConnectTimer = setTimeout(() => {
+            this._wsConnectTimer = 0;
+            if (this.readyState !== 0 || this._usingFallbackWs || this._fallbackWs !== ws) return;
+            this._fallbackFailed = true;
+            this._fallbackWs = null;
+            ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+            try { ws.close(); } catch {}
+            if (this._wtFailed && this.readyState === 0) {
+              this._fire('error', new Event('error'));
+              this._finishClose(1006, 'ws-connect-timeout', false);
+            }
+          }, WS_FALLBACK_CONNECT_TIMEOUT_MS);
+        }
         ws.onopen = () => {
           if (this.readyState !== 0 || this._fallbackWs !== ws) {
             try { ws.close(); } catch {}
@@ -135,27 +166,26 @@
           if (this.readyState === 0 && !this._usingFallbackWs) {
             this._startFallbackWs();
           }
-        }, 100);
+        }, HAPPY_EYEBALLS_DELAY_MS);
         try {
           const wt = new WebTransport(targetWtUrl);
           this._wt = wt;
-          await Promise.race([
-            wt.ready,
+          const bidi = await Promise.race([
+            wt.ready.then(() => {
+              if (this.readyState !== 0 || this._usingFallbackWs) return null;
+              return wt.createBidirectionalStream();
+            }),
             new Promise((_, reject) => {
-              this._wtTimeoutTimer = setTimeout(() => reject(new Error('WT timeout')), 1200);
+              this._wtTimeoutTimer = setTimeout(() => reject(new Error('WT timeout')), WT_CONNECT_TIMEOUT_MS);
             }),
           ]);
           if (this._wtTimeoutTimer) { clearTimeout(this._wtTimeoutTimer); this._wtTimeoutTimer = 0; }
-          if (this.readyState !== 0 || this._usingFallbackWs) {
-            try { wt.close(); } catch {}
-            return;
-          }
-          const bidi = await wt.createBidirectionalStream();
-          if (this.readyState !== 0 || this._usingFallbackWs) {
+          if (!bidi || this.readyState !== 0 || this._usingFallbackWs) {
             try { wt.close(); } catch {}
             return;
           }
           if (this._happyEyeballsTimer) { clearTimeout(this._happyEyeballsTimer); this._happyEyeballsTimer = 0; }
+          if (this._wsConnectTimer) { clearTimeout(this._wsConnectTimer); this._wsConnectTimer = 0; }
           if (this._fallbackWs) {
             const fb = this._fallbackWs;
             this._fallbackWs = null;
@@ -179,7 +209,7 @@
           if (this._usingFallbackWs || this.readyState !== 0) return;
           this._wtFailed = true;
           window.__agyWtDisabled = true;
-          try { localStorage.setItem(WT_FAIL_KEY, String(Date.now() + 6 * 60 * 60 * 1000)); } catch {}
+          try { localStorage.setItem(WT_FAIL_KEY, String(Date.now() + WT_COOLDOWN_MS)); } catch {}
           if (!this._claimed && typeof this._onPreClaimFail === 'function') {
             const cb = this._onPreClaimFail;
             this._onPreClaimFail = null;
@@ -277,7 +307,7 @@
                 if (flags & 0x02) {
                   const ds = new DecompressionStream('deflate-raw');
                   const writer = ds.writable.getWriter();
-                  void writer.write(payload).then(() => writer.close());
+                  writer.write(payload).then(() => writer.close()).catch(() => {});
                   payload = new Uint8Array(await new Response(ds.readable).arrayBuffer());
                 }
                 if (this.readyState !== 1) return;
@@ -285,6 +315,8 @@
                 if (flags & 0x01) {
                   if (this.binaryType === 'blob') {
                     msgData = new Blob([payload]);
+                  } else if (payload.byteOffset === 0 && payload.byteLength === payload.buffer.byteLength) {
+                    msgData = payload.buffer;
                   } else {
                     const copy = new Uint8Array(payload.byteLength);
                     copy.set(payload);
@@ -292,6 +324,11 @@
                   }
                 } else {
                   msgData = textDecoder.decode(payload);
+                }
+                this._hasInbound = true;
+                if (this._wtFirstMsgTimer) {
+                  clearTimeout(this._wtFirstMsgTimer);
+                  this._wtFirstMsgTimer = 0;
                 }
                 this._fire('message', new MessageEvent('message', { data: msgData }));
               }
@@ -314,6 +351,17 @@
           return;
         }
         if (!this._writer) return;
+        if (!this._hasInbound && !this._wtFirstMsgTimer) {
+          this._wtFirstMsgTimer = setTimeout(() => {
+            this._wtFirstMsgTimer = 0;
+            if (this.readyState === 1 && !this._usingFallbackWs && !this._delegate && !this._hasInbound) {
+              this._wtFailed = true;
+              window.__agyWtDisabled = true;
+              try { localStorage.setItem(WT_FAIL_KEY, String(Date.now() + WT_COOLDOWN_MS)); } catch {}
+              this._finishClose(1006, 'wt-blackhole-timeout', false);
+            }
+          }, WT_FIRST_MSG_TIMEOUT_MS);
+        }
         let flags = 0;
         let bytes;
         if (typeof data === 'string') {
@@ -338,8 +386,20 @@
         this.bufferedAmount += frame.byteLength;
         const writer = this._writer;
         this._sendChain = this._sendChain.then(
-          () => writer.write(frame).finally(() => { this.bufferedAmount = Math.max(0, this.bufferedAmount - frame.byteLength); }),
-          () => { this.bufferedAmount = Math.max(0, this.bufferedAmount - frame.byteLength); },
+          () =>
+            writer
+              .write(frame)
+              .catch(() => {
+                if (this.readyState === 1 && this._writer === writer) {
+                  this._finishClose(1006, 'wt-write-error', false);
+                }
+              })
+              .finally(() => {
+                this.bufferedAmount = Math.max(0, this.bufferedAmount - frame.byteLength);
+              }),
+          () => {
+            this.bufferedAmount = Math.max(0, this.bufferedAmount - frame.byteLength);
+          },
         );
       }
 
@@ -365,6 +425,9 @@
         this._writer = null;
         this._reader = null;
         this._wt = null;
+        this.bufferedAmount = 0;
+        this.extensions = donor.extensions || '';
+        window.__agyActiveTransport = this.extensions === 'webtransport-quic' ? 'webtransport-quic' : 'websocket-tcp';
         this._delegate = donor;
         donor._claimed = true;
         donor._onInboundMessage = (ev) => {

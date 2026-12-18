@@ -54,10 +54,11 @@
     return fetch(url, opts);
   }
 
-  const BACKOFF_MS = [2000, 4000, 8000, 15000, 15000];
+  const BACKOFF_MS = [2000, 4000, 8000, 15000];
   let healthInFlight = null;
   let retryCount = 0;
   let retryTimer = null;
+  let wasDegraded = false;
   let updateAvailable = false;
 
   function clearRetryTimer() {
@@ -70,23 +71,30 @@
   function scheduleHealthRetry() {
     clearRetryTimer();
     if (document.visibilityState === 'hidden') return;
-    if (retryCount >= BACKOFF_MS.length) return;
-    const delay = BACKOFF_MS[retryCount++];
+    const baseDelay = BACKOFF_MS[Math.min(retryCount, BACKOFF_MS.length - 1)];
+    retryCount = Math.min(retryCount + 1, BACKOFF_MS.length);
+    const jitter = Math.round(baseDelay * (0.85 + Math.random() * 0.3));
     retryTimer = setTimeout(() => {
       retryTimer = null;
       checkRelayHealth();
-    }, delay);
+    }, jitter);
   }
 
   function checkRelayHealth() {
     if (healthInFlight) return healthInFlight;
     healthInFlight = (async () => {
       try {
-        const r = await fetchWithTimeout('/relay-health', { cache: 'no-store' }, 4000);
+        const r = await fetchWithTimeout('/relay-health', { cache: 'no-store' }, 5000);
         if (r.ok) {
+          const recovered = wasDegraded;
+          wasDegraded = false;
           retryCount = 0;
           clearRetryTimer();
           if (!updateAvailable) setOfflineBanner(false);
+          if (recovered) {
+            wakeControlBackoff?.();
+            triggerSocketProbe?.(0, { timeoutMs: 1200, prewarmStandby: true });
+          }
           return true;
         }
         if (r.status === 401) {
@@ -94,10 +102,12 @@
           setOfflineBanner(true, '登录态已过期，请刷新重新认证', '刷新', () => location.reload());
           return false;
         }
+        wasDegraded = true;
         setOfflineBanner(true, '后端未就绪 (' + r.status + ')，正在重试…', '重连', () => location.reload());
         scheduleHealthRetry();
         return false;
       } catch {
+        wasDegraded = true;
         setOfflineBanner(true, '连接暂时中断，正在重试…', '重连', () => location.reload());
         scheduleHealthRetry();
         return false;
@@ -251,7 +261,9 @@
     }
 
     let hiddenAt = 0;
+    let netChangeTimer = 0;
     window.addEventListener?.('offline', () => {
+      wasDegraded = true;
       clearRetryTimer();
       setOfflineBanner(true, '网络已断开');
     });
@@ -259,11 +271,24 @@
       retryCount = 0;
       wakeControlBackoff?.();
       checkRelayHealth();
-      triggerSocketProbe?.(1500, { timeoutMs: 200, prewarmStandby: true });
+      triggerSocketProbe?.(1500, { timeoutMs: 600, prewarmStandby: true });
     });
+    if (navigator?.connection?.addEventListener) {
+      navigator.connection.addEventListener('change', () => {
+        if (document.visibilityState === 'hidden') return;
+        if (netChangeTimer) clearTimeout(netChangeTimer);
+        netChangeTimer = setTimeout(() => {
+          netChangeTimer = 0;
+          retryCount = 0;
+          wakeControlBackoff?.();
+          checkRelayHealth();
+          triggerSocketProbe?.(1000, { timeoutMs: 600, prewarmStandby: true });
+        }, 300);
+      });
+    }
     window.addEventListener?.('pageshow', () => {
       wakeControlBackoff?.();
-      triggerSocketProbe?.(1500, { timeoutMs: 200, prewarmStandby: true });
+      triggerSocketProbe?.(1500, { timeoutMs: 600, prewarmStandby: true });
     });
     document.addEventListener?.('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
@@ -272,7 +297,7 @@
         retryCount = 0;
         if (hiddenMs >= 3000) wakeControlBackoff?.();
         checkRelayHealth();
-        triggerSocketProbe?.(1500, { timeoutMs: hiddenMs >= 5000 ? 200 : 450, prewarmStandby: hiddenMs >= 5000 });
+        triggerSocketProbe?.(1500, { timeoutMs: hiddenMs >= 5000 ? 600 : 1200, prewarmStandby: hiddenMs >= 5000 });
       } else {
         hiddenAt = Date.now();
         clearRetryTimer();
@@ -281,9 +306,9 @@
     if (typeof setInterval === 'function' && triggerSocketProbe) {
       setInterval(() => {
         if (document.visibilityState === 'visible') {
-          triggerSocketProbe(12000, { timeoutMs: 600, prewarmStandby: false });
+          triggerSocketProbe(15000, { timeoutMs: 2500, prewarmStandby: false });
         }
-      }, 15000);
+      }, 20000);
     }
 
     const PUSH_DISMISS_KEY = 'agy_relay_push_dismissed';
@@ -517,6 +542,7 @@
     }
 
     initMobileFileSheet();
+    initInputAssist();
   }
 
   if (document.readyState === 'loading') {

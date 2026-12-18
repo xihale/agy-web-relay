@@ -30,10 +30,27 @@ import (
 )
 
 const (
-	flagBinary        byte   = 0x01
-	flagDeflate       byte   = 0x02
-	deflateMinBytes          = 256
-	maxWSMessageBytes uint32 = 64 * 1024 * 1024
+	flagBinary                byte   = 0x01
+	flagDeflate               byte   = 0x02
+	deflateMinBytes                  = 256
+	deflateHighLevelThreshold        = 64 * 1024
+	maxWSMessageBytes         uint32 = 64 * 1024 * 1024
+	wsWriteDeadline                  = 15 * time.Second
+)
+
+var (
+	flateFastPool = sync.Pool{
+		New: func() any {
+			w, _ := flate.NewWriter(io.Discard, 3)
+			return w
+		},
+	}
+	flateHighPool = sync.Pool{
+		New: func() any {
+			w, _ := flate.NewWriter(io.Discard, 5)
+			return w
+		},
+	}
 )
 
 type slicePool struct {
@@ -105,11 +122,14 @@ func bridgeWebTransportToWS(sess *webtransport.Session, backendWSURL string, bac
 		err  error
 	}
 
+	bridgeCtx, bridgeCancel := context.WithCancel(r.Context())
+	defer bridgeCancel()
+
 	streamCh := make(chan streamRes, 1)
 	wsCh := make(chan wsRes, 1)
 
 	go func() {
-		acceptCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		acceptCtx, cancel := context.WithTimeout(bridgeCtx, 10*time.Second)
 		s, err := sess.AcceptStream(acceptCtx)
 		cancel()
 		streamCh <- streamRes{s, err}
@@ -120,6 +140,8 @@ func bridgeWebTransportToWS(sess *webtransport.Session, backendWSURL string, bac
 			TLSClientConfig:   backendTLS,
 			HandshakeTimeout:  5 * time.Second,
 			EnableCompression: false,
+			ReadBufferSize:    64 * 1024,
+			WriteBufferSize:   64 * 1024,
 		}
 		upHeaders := http.Header{}
 		upHeaders.Set("Origin", "https://"+r.Host)
@@ -129,21 +151,41 @@ func bridgeWebTransportToWS(sess *webtransport.Session, backendWSURL string, bac
 		if cookie := r.Header.Get("Cookie"); cookie != "" {
 			upHeaders.Set("Cookie", cookie)
 		}
-		conn, _, err := dialer.DialContext(r.Context(), backendWSURL, upHeaders)
+		conn, _, err := dialer.DialContext(bridgeCtx, backendWSURL, upHeaders)
 		wsCh <- wsRes{conn, err}
 	}()
 
-	sr := <-streamCh
-	wr := <-wsCh
-	if sr.err != nil {
-		if wr.conn != nil {
-			wr.conn.Close()
+	var sr streamRes
+	var wr wsRes
+	select {
+	case sr = <-streamCh:
+		if sr.err != nil {
+			bridgeCancel()
+			wr = <-wsCh
+			if wr.conn != nil {
+				wr.conn.Close()
+			}
+			return
 		}
-		return
-	}
-	if wr.err != nil {
-		sr.stream.Close()
-		return
+		wr = <-wsCh
+		if wr.err != nil {
+			sr.stream.Close()
+			return
+		}
+	case wr = <-wsCh:
+		if wr.err != nil {
+			bridgeCancel()
+			sr = <-streamCh
+			if sr.stream != nil {
+				sr.stream.Close()
+			}
+			return
+		}
+		sr = <-streamCh
+		if sr.err != nil {
+			wr.conn.Close()
+			return
+		}
 	}
 
 	stream := sr.stream
@@ -169,7 +211,18 @@ func bridgeWebTransportToWS(sess *webtransport.Session, backendWSURL string, bac
 	go func() {
 		bw := bufio.NewWriterSize(stream, 64*1024)
 		var compBuf bytes.Buffer
-		fw, _ := flate.NewWriter(&compBuf, 3)
+		fwFast, _ := flateFastPool.Get().(*flate.Writer)
+		fwHigh, _ := flateHighPool.Get().(*flate.Writer)
+		defer func() {
+			if fwFast != nil {
+				fwFast.Reset(io.Discard)
+				flateFastPool.Put(fwFast)
+			}
+			if fwHigh != nil {
+				fwHigh.Reset(io.Discard)
+				flateHighPool.Put(fwHigh)
+			}
+		}()
 		var hdr [5]byte
 		for {
 			msgType, data, err := upConn.ReadMessage()
@@ -185,6 +238,10 @@ func bridgeWebTransportToWS(sess *webtransport.Session, backendWSURL string, bac
 				flags |= flagBinary
 			}
 			out := data
+			fw := fwFast
+			if len(data) >= deflateHighLevelThreshold && fwHigh != nil {
+				fw = fwHigh
+			}
 			if len(data) >= deflateMinBytes && fw != nil {
 				compBuf.Reset()
 				fw.Reset(&compBuf)
@@ -197,6 +254,7 @@ func bridgeWebTransportToWS(sess *webtransport.Session, backendWSURL string, bac
 			}
 			hdr[0] = flags
 			binary.BigEndian.PutUint32(hdr[1:5], uint32(len(out)))
+			_ = stream.SetWriteDeadline(time.Now().Add(wsWriteDeadline))
 			if _, werr := bw.Write(hdr[:]); werr != nil {
 				errCh <- werr
 				return
@@ -211,6 +269,7 @@ func bridgeWebTransportToWS(sess *webtransport.Session, backendWSURL string, bac
 				errCh <- ferr
 				return
 			}
+			_ = stream.SetWriteDeadline(time.Time{})
 		}
 	}()
 
@@ -258,10 +317,12 @@ func bridgeWebTransportToWS(sess *webtransport.Session, backendWSURL string, bac
 			if flags&flagBinary != 0 {
 				msgType = websocket.BinaryMessage
 			}
+			_ = upConn.SetWriteDeadline(time.Now().Add(wsWriteDeadline))
 			if err := upConn.WriteMessage(msgType, payload); err != nil {
 				errCh <- err
 				return
 			}
+			_ = upConn.SetWriteDeadline(time.Time{})
 		}
 	}()
 
@@ -299,16 +360,24 @@ func main() {
 		ClientSessionCache: tls.NewLRUClientSessionCache(64),
 	}
 	backendTransport := &http.Transport{
-		TLSClientConfig:     backendTLS,
-		DisableCompression:  true,
-		MaxIdleConns:        128,
-		MaxIdleConnsPerHost: 64,
-		IdleConnTimeout:     90 * time.Second,
-		ForceAttemptHTTP2:   true,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 15 * time.Second,
+		}).DialContext,
+		TLSClientConfig:       backendTLS,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DisableCompression:    true,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		ReadBufferSize:        64 * 1024,
+		WriteBufferSize:       64 * 1024,
+		ForceAttemptHTTP2:     true,
 	}
 	authClient := &http.Client{
 		Transport: backendTransport,
-		Timeout:   3 * time.Second,
+		Timeout:   5 * time.Second,
 	}
 
 	_, portStr, err := net.SplitHostPort(*listenAddr)
@@ -356,10 +425,11 @@ func main() {
 	})
 	quicCfg := &quic.Config{
 		InitialPacketSize:              uint16(pktSize),
-		Allow0RTT:                      true,
+		DisablePathMTUDiscovery:        true,
+		Allow0RTT:                      false,
 		MaxIncomingStreams:             256,
 		KeepAlivePeriod:                15 * time.Second,
-		MaxIdleTimeout:                 5 * time.Minute,
+		MaxIdleTimeout:                 90 * time.Second,
 		InitialStreamReceiveWindow:     4 * 1024 * 1024,
 		MaxStreamReceiveWindow:         16 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 8 * 1024 * 1024,
@@ -408,8 +478,10 @@ func main() {
 	}
 
 	tcpServer := &http.Server{
-		Addr:    *listenAddr,
-		Handler: mux,
+		Addr:              *listenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		TLSConfig: &tls.Config{
 			Certificates: []tls.Certificate{cert},
 			MinVersion:   tls.VersionTLS12,

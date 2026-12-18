@@ -62,7 +62,18 @@
     function preloadBootKeys(bootCascadeId) {
       if (preloadStarted) return Promise.resolve();
       preloadStarted = true;
-      const keys = ['boot:userStatus', 'boot:summaries'];
+      const keys = [
+        'boot:userStatus',
+        'boot:localUserInfo',
+        'boot:serverConfig',
+        'boot:mendelFlags',
+        'boot:cascadeNuxes',
+        'boot:listProjects',
+        'boot:hasAuthToken',
+        'boot:authStatus',
+        'boot:adminControls',
+        'boot:summaries',
+      ];
       if (bootCascadeId) keys.push('convo:' + bootCascadeId);
       return openDb()
         .then((db) => {
@@ -99,37 +110,46 @@
       return hit.data;
     }
 
-    function getConvoAsync(cascadeId, opts = null) {
+    function getConvoRecordAsync(cascadeId, opts = null) {
       if (!cascadeId) return Promise.resolve(null);
       const key = 'convo:' + cascadeId;
       const bypassMemory = Boolean(opts && opts.bypassMemory);
-      const mem = getBoot(key);
-      if (!bypassMemory && mem !== null) return Promise.resolve(mem);
+      const memHit = bootMemory.get(key);
+      const memRec =
+        memHit && Date.now() - memHit.updatedAt <= TTL_MS
+          ? { data: memHit.data, updatedAt: memHit.updatedAt }
+          : null;
+      if (memHit && !memRec) bootMemory.delete(key);
+      if (!bypassMemory && memRec !== null) return Promise.resolve(memRec);
       return openDb()
         .then((db) => {
-          if (!db) return bypassMemory ? mem : null;
+          if (!db) return bypassMemory ? memRec : null;
           return new Promise((resolve) => {
             try {
               const tx = db.transaction(STORE_NAME, 'readonly');
               const store = tx.objectStore(STORE_NAME);
               readRecord(store, key).then((rec) => {
                 if (!isFresh(rec)) {
-                  resolve(bypassMemory ? mem : null);
+                  resolve(bypassMemory ? memRec : null);
                   return;
                 }
                 const prev = bootMemory.get(key);
                 if (!prev || rec.updatedAt >= prev.updatedAt) {
                   bootMemory.set(key, { data: rec.data, updatedAt: rec.updatedAt });
                 }
-                resolve(rec.data);
+                resolve({ data: rec.data, updatedAt: rec.updatedAt });
               });
-              tx.onerror = () => resolve(bypassMemory ? mem : null);
+              tx.onerror = () => resolve(bypassMemory ? memRec : null);
             } catch {
-              resolve(bypassMemory ? mem : null);
+              resolve(bypassMemory ? memRec : null);
             }
           });
         })
-        .catch(() => (bypassMemory ? mem : null));
+        .catch(() => (bypassMemory ? memRec : null));
+    }
+
+    function getConvoAsync(cascadeId, opts = null) {
+      return getConvoRecordAsync(cascadeId, opts).then((rec) => (rec ? rec.data : null));
     }
 
     function pruneOldConvoKeys(store) {
@@ -267,11 +287,42 @@
       return { updates: out };
     }
 
+    function deleteKey(key) {
+      if (!key) return;
+      bootMemory.delete(key);
+      const prev = pendingWrites.get(key);
+      if (prev) {
+        if (prev.kind === 'idle' && typeof cancelIdleCallback === 'function') cancelIdleCallback(prev.id);
+        else clearTimeout(prev.id);
+        pendingWrites.delete(key);
+      }
+      if (!hasIdb()) return;
+      void openDb()
+        .then((db) => {
+          if (!db) return;
+          return new Promise((resolve) => {
+            try {
+              const tx = db.transaction(STORE_NAME, 'readwrite');
+              tx.objectStore(STORE_NAME).delete(key);
+              const finish = () => resolve();
+              tx.oncomplete = finish;
+              tx.onerror = finish;
+              tx.onabort = finish;
+            } catch {
+              resolve();
+            }
+          });
+        })
+        .catch(() => {});
+    }
+
     return {
       preloadBootKeys,
       getBoot,
       getConvoAsync,
+      getConvoRecordAsync,
       putDebounced,
+      delete: deleteKey,
       compactSummaries,
     };
   }

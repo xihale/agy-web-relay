@@ -491,11 +491,27 @@ export function createWebPushManager({
       ...(useHttp ? {} : { rejectUnauthorized: false }),
     };
 
+    let headerTimer = null;
+    const clearHeaderTimer = () => {
+      if (headerTimer) {
+        clearTimeout(headerTimer);
+        headerTimer = null;
+      }
+    };
+    let finished = false;
+    const onDisconnect = () => {
+      if (finished) return;
+      finished = true;
+      clearHeaderTimer();
+      if (monitorReq === req) monitorReq = null;
+      scheduleReconnect();
+    };
+
     const req = transport.request(reqOpts, (res) => {
+      clearHeaderTimer();
       if (res.statusCode !== 200) {
         res.resume();
-        if (monitorReq === req) monitorReq = null;
-        scheduleReconnect();
+        onDisconnect();
         return;
       }
 
@@ -523,21 +539,27 @@ export function createWebPushManager({
         }
       });
 
-      res.on('end', () => {
-        if (monitorReq === req) monitorReq = null;
-        scheduleReconnect();
-      });
-      res.on('error', () => {
-        if (monitorReq === req) monitorReq = null;
-        scheduleReconnect();
-      });
+      res.on('end', onDisconnect);
+      res.on('close', onDisconnect);
+      res.on('error', onDisconnect);
     });
 
     monitorReq = req;
-    req.on('error', () => {
-      if (monitorReq === req) monitorReq = null;
-      scheduleReconnect();
+    req.on('socket', (sock) => {
+      try {
+        sock.setNoDelay?.(true);
+        sock.setKeepAlive?.(true, 15_000);
+      } catch {}
     });
+    headerTimer = setTimeout(() => {
+      headerTimer = null;
+      try {
+        req.destroy(new Error('WebPush monitor response timeout'));
+      } catch {}
+      onDisconnect();
+    }, 10_000);
+    headerTimer.unref?.();
+    req.on('error', onDisconnect);
     req.end(frame);
   };
 

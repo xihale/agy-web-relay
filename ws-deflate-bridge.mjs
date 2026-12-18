@@ -429,7 +429,15 @@ function parseUpstreamHeadersBlock(headerText) {
   return { statusCode, headers };
 }
 
-export function attachWebSocketBridge({ req, clientSocket, upstreamSocket, head, rawRequestHeaders, onCleanup }) {
+export function attachWebSocketBridge({
+  req,
+  clientSocket,
+  upstreamSocket,
+  head,
+  rawRequestHeaders,
+  handshakeTimeoutMs = 8_000,
+  onCleanup,
+}) {
   clientSocket.setNoDelay?.(true);
   upstreamSocket.setNoDelay?.(true);
 
@@ -442,11 +450,28 @@ export function attachWebSocketBridge({ req, clientSocket, upstreamSocket, head,
   }
 
   let closed = false;
+  let hsTimer = null;
+  const clearHandshakeTimer = () => {
+    if (hsTimer) {
+      clearTimeout(hsTimer);
+      hsTimer = null;
+    }
+  };
   const abortBridge = () => {
     if (closed) return;
     closed = true;
+    clearHandshakeTimer();
     onCleanup?.();
   };
+
+  if (handshakeTimeoutMs > 0) {
+    hsTimer = setTimeout(() => {
+      hsTimer = null;
+      upstreamSocket.removeListener('data', onUpstreamHandshakeData);
+      abortBridge();
+    }, handshakeTimeoutMs);
+    hsTimer.unref?.();
+  }
 
   clientSocket.pause();
 
@@ -541,6 +566,7 @@ export function attachWebSocketBridge({ req, clientSocket, upstreamSocket, head,
     if (headerEnd === -1) return;
 
     upstreamSocket.removeListener('data', onUpstreamHandshakeData);
+    clearHandshakeTimer();
 
     const headerBuf = combined.subarray(0, headerEnd);
     const trailing = combined.subarray(headerEnd + 4);

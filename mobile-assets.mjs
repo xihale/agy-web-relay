@@ -52,7 +52,7 @@ export const ICON_512 = fs.readFileSync(path.join(import.meta.dirname, 'icon-512
 export const MOBILE_CSS = readClientFile('mobile.css');
 export const SW_JS = readClientFile('sw.js');
 
-const mobileJsParts = ['idb-cache.js', 'ws-transport.js', 'ws-control.js', 'bridges.js', 'file-sheet.js', 'ui-runtime.js'].map(readClientFile);
+const mobileJsParts = ['idb-cache.js', 'ws-transport.js', 'ws-control.js', 'bridges.js', 'file-sheet.js', 'input-assist.js', 'ui-runtime.js'].map(readClientFile);
 export const MOBILE_JS = `(() => {
   if (window.__agyRelayMobileInit) return;
   window.__agyRelayMobileInit = true;

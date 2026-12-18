@@ -28,6 +28,7 @@ agy-web-relay/
     ├── ws-control.js        # /connect-websocket 控制通道接管、预取流合并与状态保活
     ├── bridges.js           # 本机链接改写、iframe/storage/notifications 桥接
     ├── file-sheet.js        # 移动端文件路径交互与工作区文件抽屉
+    ├── input-assist.js      # PWA Ctrl+N 映射为新建对话
     ├── ui-runtime.js        # 健康探测横幅、重连与 SW 消息处理调度
     ├── sw.js                # Service Worker：App Shell 缓存与通知 SPA 跳转
     └── pages.mjs            # /setup 与 /push HTML 页面生成

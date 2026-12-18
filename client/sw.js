@@ -1,12 +1,17 @@
-const CACHE_NAME = 'agy-relay-shell-v14';
+const CACHE_NAME = 'agy-relay-shell-v16';
 const ASSET_CACHE_NAME = 'agy-relay-assets-v1';
 const APP_SHELL_KEY = '/__agy_app_shell';
 const CONVO_IDB_NAME = 'agy-relay-cache-v1';
 const CONVO_IDB_STORE = 'snapshots';
 const CONVO_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DYNAMIC_STATIC_ASSET_RE = /^\/symbols-icons\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_.-]+\.(?:svg|png|webp|ico)$/;
 const CACHE_PATHS = new Set([
   '/main.js',
   '/prism_bundle.js',
+  '/workers/shiki_worker.js',
+  '/diff_worker.js',
+  '/page_agent_bundle.js',
+  '/page_facade_bundle.js',
   '/jetbox.css',
   '/compiled_tailwind.css',
   '/antigravityCascadeDone.mp3',
@@ -19,6 +24,10 @@ const CACHE_PATHS = new Set([
   '/relay-mobile.js',
   '/relay-plugin/antigravity-context.js',
 ]);
+
+function isCacheableAssetPath(pathname) {
+  return CACHE_PATHS.has(pathname) || (DYNAMIC_STATIC_ASSET_RE.test(pathname) && !pathname.includes('..'));
+}
 
 function isSpaNavigatePath(pathname) {
   if (pathname === '/' || pathname.startsWith('/c/')) return true;
@@ -328,10 +337,14 @@ async function fetchWithRevalidate(cache, cacheKey, cached, timeoutMs) {
       return { resp: cached, updated: false, etag: prevEtag };
     }
     if (resp && resp.status === 200) {
-      const nextEtag = resp.headers.get('etag');
-      await cache.put(cacheKey, resp.clone());
-      const changed = Boolean(cached && nextEtag && prevEtag !== nextEtag);
-      return { resp, updated: changed, etag: nextEtag };
+      const ct = resp.headers?.get?.('content-type') || '';
+      if (!/^text\/html\b/i.test(ct)) {
+        const nextEtag = resp.headers?.get?.('etag') || null;
+        await cache.put(cacheKey, resp.clone());
+        const changed = Boolean(cached && nextEtag && prevEtag !== nextEtag);
+        return { resp, updated: changed, etag: nextEtag };
+      }
+      return { resp, updated: false, etag: null };
     }
     return { resp, updated: false, etag: null };
   } catch {
@@ -404,7 +417,20 @@ self.addEventListener('fetch', (event) => {
       const cache = await caches.open(CACHE_NAME);
       const cached = await cache.match(APP_SHELL_KEY);
       if (cached) {
-        event.waitUntil(revalidateAppShell(cache, cached).catch(() => {}));
+        event.waitUntil((async () => {
+          let timer = null;
+          let sig = null;
+          if (typeof AbortController !== 'undefined') {
+            const ac = new AbortController();
+            sig = ac.signal;
+            timer = setTimeout(() => ac.abort(), 8000);
+          }
+          try {
+            await revalidateAppShell(cache, cached, sig);
+          } catch {} finally {
+            if (timer) clearTimeout(timer);
+          }
+        })());
         return cached;
       }
       try {
@@ -420,9 +446,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (!CACHE_PATHS.has(url.pathname)) return;
+  if (!isCacheableAssetPath(url.pathname)) return;
 
-  const hasVersion = url.searchParams.has('v');
+  const vParam = url.searchParams.get('v');
+  const hasVersion = Boolean(vParam && vParam !== 'dev');
   const cacheKey = hasVersion ? url.pathname + url.search : url.pathname;
 
   event.respondWith((async () => {
@@ -433,8 +460,11 @@ self.addEventListener('fetch', (event) => {
       try {
         const resp = await fetch(req);
         if (resp && resp.status === 200) {
-          await assetCache.put(cacheKey, resp.clone());
-          event.waitUntil(pruneOlderVersions(assetCache, url.pathname, cacheKey));
+          const ct = resp.headers?.get?.('content-type') || '';
+          if (!/^text\/html\b/i.test(ct)) {
+            await assetCache.put(cacheKey, resp.clone());
+            event.waitUntil(pruneOlderVersions(assetCache, url.pathname, cacheKey));
+          }
         }
         return resp;
       } catch {
@@ -448,7 +478,7 @@ self.addEventListener('fetch', (event) => {
     const cached = await cache.match(cacheKey);
 
     const revalidate = (async () => {
-      const result = await fetchWithRevalidate(cache, url.pathname, cached, 0);
+      const result = await fetchWithRevalidate(cache, url.pathname, cached, cached ? 10000 : 15000);
       if (url.pathname === '/main.js' && result.updated && result.etag) {
         try {
           const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: false });

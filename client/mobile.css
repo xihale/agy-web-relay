@@ -10,6 +10,14 @@ html {
   }
 }
 
+html[style*="color-scheme: light"] {
+  background: #ffffff;
+}
+
+html[style*="color-scheme: dark"] {
+  background: #0b0b0f;
+}
+
 html, body {
   overscroll-behavior: none;
   -webkit-tap-highlight-color: transparent;
@@ -57,6 +65,24 @@ html, body {
     border-color: rgba(0, 0, 0, 0.12);
     border-top-color: rgba(0, 122, 204, 0.85);
   }
+}
+
+html[style*="color-scheme: light"] #root:empty {
+  background: #ffffff;
+}
+
+html[style*="color-scheme: light"] #root:empty::before {
+  border-color: rgba(0, 0, 0, 0.12);
+  border-top-color: rgba(0, 122, 204, 0.85);
+}
+
+html[style*="color-scheme: dark"] #root:empty {
+  background: #0b0b0f;
+}
+
+html[style*="color-scheme: dark"] #root:empty::before {
+  border-color: rgba(255, 255, 255, 0.14);
+  border-top-color: rgba(122, 162, 247, 0.9);
 }
 
 /* Keep the app wrapper bound to #root (including --agy-vvh and horizontal safe areas) */
@@ -144,6 +170,7 @@ html, body {
   transition: opacity 180ms ease, transform 180ms ease;
 }
 #agy-relay-push-banner {
+  top: calc(env(safe-area-inset-top, 0px) + 48px);
   z-index: 2147483646;
 }
 #agy-relay-net-banner[data-visible="1"],

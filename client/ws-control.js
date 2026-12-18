@@ -63,10 +63,78 @@
     const openControlStreams = new Map();
     const prefetchStreams = new Map();
     let preSeq = 0;
-    let bootUserStatus = null;
+    const BOOT_UNARY_SPECS = [
+      {
+        match: '/GetUserStatus',
+        procedure: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+        preId: '__agy_pre_user',
+        idbKey: 'boot:userStatus',
+      },
+      {
+        match: '/GetLocalUserInfo',
+        procedure: '/exa.language_server_pb.LanguageServerService/GetLocalUserInfo',
+        preId: '__agy_pre_local_user',
+        idbKey: 'boot:localUserInfo',
+      },
+      {
+        match: '/GetServerConfiguration',
+        procedure: '/exa.language_server_pb.LanguageServerService/GetServerConfiguration',
+        preId: '__agy_pre_srv_cfg',
+        idbKey: 'boot:serverConfig',
+      },
+      {
+        match: '/GetMendelFlags',
+        procedure: '/exa.language_server_pb.LanguageServerService/GetMendelFlags',
+        preId: '__agy_pre_mendel',
+        idbKey: 'boot:mendelFlags',
+      },
+      {
+        match: '/GetCascadeNuxes',
+        procedure: '/exa.language_server_pb.LanguageServerService/GetCascadeNuxes',
+        preId: '__agy_pre_nuxes',
+        idbKey: 'boot:cascadeNuxes',
+      },
+      {
+        match: '/ListProjects',
+        procedure: '/exa.language_server_pb.LanguageServerService/ListProjects',
+        preId: '__agy_pre_projects',
+        idbKey: 'boot:listProjects',
+      },
+      {
+        match: '/HasAuthToken',
+        procedure: '/exa.language_server_pb.LanguageServerService/HasAuthToken',
+        preId: '__agy_pre_has_auth',
+        idbKey: 'boot:hasAuthToken',
+      },
+      {
+        match: '/GetAuthStatus',
+        procedure: '/exa.language_server_pb.LanguageServerService/GetAuthStatus',
+        preId: '__agy_pre_auth_status',
+        idbKey: 'boot:authStatus',
+      },
+      {
+        match: '/FetchAdminControls',
+        procedure: '/exa.language_server_pb.LanguageServerService/FetchAdminControls',
+        preId: '__agy_pre_admin_ctrls',
+        idbKey: 'boot:adminControls',
+      },
+    ];
+    const bootUnaryStates = new Map();
+    for (const spec of BOOT_UNARY_SPECS) {
+      bootUnaryStates.set(spec.preId, {
+        spec,
+        payload: null,
+        at: 0,
+        sock: null,
+        inFlight: false,
+        adoptedId: null,
+        servedBoot: false,
+      });
+    }
     let bootSumState = null;
     const streamAliases = new Map();
     const reverseAliases = new Map();
+    const subscriberAliases = new Map();
 
     const textDecoder = new TextDecoder();
     const textEncoder = new TextEncoder();
@@ -106,7 +174,7 @@
         typeof fn === 'function' &&
         fn.length === 0 &&
         BACKOFF_DELAYS.has(ms) &&
-        (!activeControlSocket || activeControlSocket.readyState !== 1 || Date.now() - lastSocketCloseAt < 150);
+        (!activeControlSocket || activeControlSocket.readyState !== 1);
       if (!trackable) {
         return nativeSetTimeout(fn, delay, ...args);
       }
@@ -137,15 +205,91 @@
       }
     };
 
+    const QUEUED_FIELD_RE = /queue/i;
+    const READ_ONLY_RPC_RE =
+      /\/(?:StreamAgentStateUpdates|RequestAgentStatePageUpdate|JetboxSubscribeToSummaries|Get|List|Fetch|Has|Check|Search|Query)/;
+
+    const snapshotHasQueuedData = (val, depth = 0) => {
+      if (!val || typeof val !== 'object' || Array.isArray(val) || depth > 4) return false;
+      const keys = Object.keys(val);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = val[k];
+        if (QUEUED_FIELD_RE.test(k)) {
+          if (Array.isArray(v)) {
+            if (v.length > 0) return true;
+          } else if (v && typeof v === 'object') {
+            if (Object.keys(v).length > 0) return true;
+          } else if (typeof v === 'number') {
+            if (v > 0) return true;
+          } else if (v) {
+            return true;
+          }
+        } else if (v && typeof v === 'object' && !Array.isArray(v) && k !== 'steps' && k !== 'metadata') {
+          if (snapshotHasQueuedData(v, depth + 1)) return true;
+        }
+      }
+      return false;
+    };
+
+    const sanitizeConvoSnapshot = (val, depth = 0) => {
+      if (!val || typeof val !== 'object' || Array.isArray(val) || depth > 4) return val;
+      const keys = Object.keys(val);
+      let out = null;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = val[k];
+        if (QUEUED_FIELD_RE.test(k)) {
+          if (!out) {
+            out = {};
+            for (let j = 0; j < i; j++) out[keys[j]] = val[keys[j]];
+          }
+          continue;
+        }
+        let nextV = v;
+        if (v && typeof v === 'object' && !Array.isArray(v) && k !== 'steps' && k !== 'metadata') {
+          nextV = sanitizeConvoSnapshot(v, depth + 1);
+        }
+        if (nextV !== v && !out) {
+          out = {};
+          for (let j = 0; j < i; j++) out[keys[j]] = val[keys[j]];
+        }
+        if (out) out[k] = nextV;
+      }
+      return out || val;
+    };
+
+    const invalidateConvoCache = (cascadeId) => {
+      if (!cascadeId) return;
+      convoSnapshotCache.delete(cascadeId);
+      agyIdbCache.delete('convo:' + cascadeId);
+    };
+
+    const noteLiveStateFrame = (streamId, payload) => {
+      const openEntry = streamId ? openStateStreams.get(streamId) : null;
+      if (!openEntry) return null;
+      openEntry.frameCount = (openEntry.frameCount || 0) + 1;
+      openEntry.lastLiveAt = Date.now();
+      if (!openEntry.hasQueuedActivity && payload && snapshotHasQueuedData(payload)) {
+        openEntry.hasQueuedActivity = true;
+      }
+      if (openEntry.frameCount > 1 && openEntry.cacheValid) {
+        openEntry.cacheValid = false;
+        invalidateConvoCache(openEntry.cascadeId);
+      }
+      return openEntry;
+    };
+
     const cacheConvoSnapshot = (cascadeId, payload) => {
       if (!cascadeId || !payload) return;
+      const clean = sanitizeConvoSnapshot(payload);
       if (convoSnapshotCache.has(cascadeId)) convoSnapshotCache.delete(cascadeId);
       else if (convoSnapshotCache.size >= CONVO_CACHE_MAX) {
         const oldestKey = convoSnapshotCache.keys().next().value;
         if (oldestKey !== undefined) convoSnapshotCache.delete(oldestKey);
       }
-      convoSnapshotCache.set(cascadeId, { payload, at: Date.now() });
-      agyIdbCache.putDebounced('convo:' + cascadeId, payload, 250);
+      convoSnapshotCache.set(cascadeId, { payload: clean, at: Date.now() });
+      agyIdbCache.putDebounced('convo:' + cascadeId, clean, 250);
     };
 
     const cancelPrefetchEntry = (sock, preId) => {
@@ -233,8 +377,18 @@
         if (info.sock === sock) {
           if (info.timer) nativeClearTimeout(info.timer);
           if (info.adoptedId) reverseAliases.delete(info.adoptedId);
+          if (info.appSubscriberId) subscriberAliases.delete(info.appSubscriberId);
           streamAliases.delete(pid);
           prefetchStreams.delete(pid);
+        }
+      }
+      for (const state of bootUnaryStates.values()) {
+        if (state.sock === sock) {
+          if (state.adoptedId) reverseAliases.delete(state.adoptedId);
+          streamAliases.delete(state.spec.preId);
+          state.sock = null;
+          state.inFlight = false;
+          state.adoptedId = null;
         }
       }
       if (bootSumState && bootSumState.sock === sock) {
@@ -260,12 +414,15 @@
       if (!sock || sock.readyState !== 1) return;
       const csrf = window.__APP_CONFIG__?.csrfToken || '';
       if (!csrf) return;
-      if (!bootUserStatus) {
+      for (const state of bootUnaryStates.values()) {
+        if (state.payload || state.inFlight) continue;
+        state.sock = sock;
+        state.inFlight = true;
         try {
           sock._rawSend(JSON.stringify({
-            streamId: '__agy_pre_user',
+            streamId: state.spec.preId,
             type: 'start',
-            procedure: '/exa.language_server_pb.LanguageServerService/GetUserStatus',
+            procedure: state.spec.procedure,
             stream: false,
             headers: {
               'x-codeium-csrf-token': [csrf],
@@ -273,7 +430,10 @@
             },
             payload: {},
           }));
-        } catch {}
+        } catch {
+          state.sock = null;
+          state.inFlight = false;
+        }
       }
       if (!bootSumState) {
         const deferMs = Number(bootOpts.deferSummariesMs || 0);
@@ -431,6 +591,11 @@
       if (!sock || sock.__agyControlHandlers) return sock;
       sock.__agyControlHandlers = true;
       sock._onInboundMessage = (ev) => {
+        sock.__agyGotInbound = true;
+        if (sock.__agyBootWatchdog) {
+          nativeClearTimeout(sock.__agyBootWatchdog);
+          sock.__agyBootWatchdog = 0;
+        }
         if (activeControlSocket === sock) {
           lastInboundAt = Date.now();
           clearProbeTimers();
@@ -438,13 +603,33 @@
         }
         const raw = ev?.data;
         if (typeof raw !== 'string') return true;
-        if (raw.includes('"__agy_pre_user"')) {
+        if (raw.includes('"__agy_probe_')) {
+          return false;
+        }
+        if (raw.includes('"__agy_pre_')) {
           try {
             const parsed = JSON.parse(raw);
-            if (parsed?.streamId === '__agy_pre_user') {
+            const uState = parsed?.streamId ? bootUnaryStates.get(parsed.streamId) : null;
+            if (uState) {
               if (parsed.type === 'data' && parsed.payload) {
-                bootUserStatus = { payload: parsed.payload, at: Date.now() };
-                agyIdbCache.putDebounced('boot:userStatus', parsed.payload, 150);
+                uState.payload = parsed.payload;
+                uState.at = Date.now();
+                agyIdbCache.putDebounced(uState.spec.idbKey, parsed.payload, 150);
+              }
+              if (uState.adoptedId) {
+                const targetId = uState.adoptedId;
+                if (parsed.type === 'end') {
+                  uState.inFlight = false;
+                  uState.sock = null;
+                  uState.adoptedId = null;
+                  streamAliases.delete(uState.spec.preId);
+                  reverseAliases.delete(targetId);
+                }
+                parsed.streamId = targetId;
+                sock._dispatchDirectMessage(JSON.stringify(parsed));
+              } else if (parsed.type === 'end') {
+                uState.inFlight = false;
+                uState.sock = null;
               }
               return false;
             }
@@ -526,14 +711,25 @@
             const info = parsed?.streamId ? prefetchStreams.get(parsed.streamId) : null;
             if (info) {
               if (info.adoptedId) {
-                if (parsed.type === 'data' && parsed.payload && !info.cached) {
-                  info.cached = true;
-                  cacheConvoSnapshot(info.cascadeId, parsed.payload);
-                  if (info.cascadeId === bootCascadeId) flushDeferredSummaries();
+                if (parsed.type === 'data') {
+                  // Live data reached the app: block late stale IDB/microtask replays (they resurrect sent queued messages).
+                  const adoptedEntry = activeStateStreams.get(info.adoptedId);
+                  if (adoptedEntry) {
+                    adoptedEntry.captured = true;
+                    activeStateStreams.delete(info.adoptedId);
+                  }
+                  const openEntry = noteLiveStateFrame(info.adoptedId, parsed.payload);
+                  if (parsed.payload && !info.cached) {
+                    info.cached = true;
+                    cacheConvoSnapshot(info.cascadeId, parsed.payload);
+                    if (openEntry) openEntry.cacheValid = true;
+                    if (info.cascadeId === bootCascadeId) flushDeferredSummaries();
+                  }
                 } else if (parsed.type === 'end') {
                   prefetchStreams.delete(parsed.streamId);
                   streamAliases.delete(parsed.streamId);
                   reverseAliases.delete(info.adoptedId);
+                  if (info.appSubscriberId) subscriberAliases.delete(info.appSubscriberId);
                   openStateStreams.delete(info.adoptedId);
                   openControlStreams.delete(info.adoptedId);
                 }
@@ -545,10 +741,12 @@
                 info.cached = true;
                 cacheConvoSnapshot(info.cascadeId, parsed.payload);
                 if (info.cascadeId === bootCascadeId) flushDeferredSummaries();
+                const safePayload = sanitizeConvoSnapshot(parsed.payload);
                 for (const [sid, entry] of activeStateStreams.entries()) {
                   if (entry.sock === sock && entry.cascadeId === info.cascadeId && !entry.captured) {
                     entry.captured = true;
-                    sock._dispatchDirectMessage(JSON.stringify({ streamId: sid, type: 'data', payload: parsed.payload }));
+                    activeStateStreams.delete(sid);
+                    sock._dispatchDirectMessage(JSON.stringify({ streamId: sid, type: 'data', payload: safePayload }));
                   }
                 }
                 cancelPrefetchEntry(info.sock, parsed.streamId);
@@ -564,10 +762,12 @@
           try {
             const parsed = JSON.parse(raw);
             if (parsed?.type === 'data') {
+              const openEntry = parsed.streamId ? noteLiveStateFrame(parsed.streamId, parsed.payload) : null;
               const entry = parsed.streamId ? activeStateStreams.get(parsed.streamId) : null;
               if (entry && !entry.captured && parsed.payload) {
                 entry.captured = true;
                 cacheConvoSnapshot(entry.cascadeId, parsed.payload);
+                if (openEntry) openEntry.cacheValid = true;
                 activeStateStreams.delete(parsed.streamId);
               }
             } else if (parsed?.type === 'end' && parsed.streamId) {
@@ -580,6 +780,10 @@
         return true;
       };
       sock.addEventListener('close', () => {
+        if (sock.__agyBootWatchdog) {
+          nativeClearTimeout(sock.__agyBootWatchdog);
+          sock.__agyBootWatchdog = 0;
+        }
         clearSocketTracking(sock);
         if (standbySocket === sock) {
           standbySocket = null;
@@ -616,6 +820,15 @@
     const tryHotSwapActiveSocket = (sock) => {
       if (!sock || activeControlSocket !== sock || sock.readyState !== 1) return false;
       if (!standbySocket || standbySocket.readyState !== 1 || typeof sock._hotSwapTransport !== 'function') return false;
+      for (const state of bootUnaryStates.values()) {
+        if (state.sock === sock && state.adoptedId && state.inFlight) return false;
+      }
+      // If any open conversation stream had queued messages or sends, do NOT silently replay
+      // StreamAgentStateUpdates on the same streamId: a fresh initial snapshot omits empty
+      // repeated queue fields in protobuf3 JSON, leaving sent messages stuck as "queued".
+      for (const entry of openStateStreams.values()) {
+        if (entry.sock === sock && entry.hasQueuedActivity) return false;
+      }
       const donor = standbySocket;
       standbySocket = null;
       clearStandby(false);
@@ -640,13 +853,18 @@
       if (typeof sock._finishClose === 'function') {
         try { sock._finishClose(1006, 'stale-probe-timeout', false); } catch {}
       }
+      if (standbySocket && standbySocket.readyState === 1) {
+        nativeSetTimeout(wakeBackoffTimers, 0);
+      }
     };
 
     const prewarmStandbySocket = (cascadeId = '') => {
       if (standbySocket || earlyWt) return;
       const fb = createControlSocket(canUseWT && !window.__agyWtDisabled);
       fb.addEventListener('open', () => {
-        if (probeTimedOut && probePendingSock && probePendingSock === activeControlSocket && tryHotSwapActiveSocket(activeControlSocket)) {
+        if (probeTimedOut && probePendingSock && probePendingSock === activeControlSocket) {
+          if (tryHotSwapActiveSocket(activeControlSocket)) return;
+          closeStaleSocket(activeControlSocket);
           return;
         }
         if (cascadeId) startConvoPrefetch(fb, cascadeId);
@@ -680,7 +898,7 @@
       }
       probePendingSock = sock;
       probeTimedOut = false;
-      const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 450;
+      const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : 1200;
       probeTimer = nativeSetTimeout(() => {
         probeTimer = 0;
         if (activeControlSocket !== sock || sock.readyState !== 1) {
@@ -690,7 +908,7 @@
         if (tryHotSwapActiveSocket(sock)) return;
         if (standbySocket && standbySocket.readyState === 0) {
           probeTimedOut = true;
-          probeGraceTimer = nativeSetTimeout(() => closeStaleSocket(sock), 1200);
+          probeGraceTimer = nativeSetTimeout(() => closeStaleSocket(sock), 3000);
           return;
         }
         closeStaleSocket(sock);
@@ -712,19 +930,24 @@
       if (cascadeId) {
         convoSnapshotCache.delete(cascadeId);
         agyIdbCache
-          .getConvoAsync(cascadeId, { bypassMemory: true })
-          .then((fresh) => {
-            if (!fresh) return;
+          .getConvoRecordAsync(cascadeId, { bypassMemory: true })
+          .then((rec) => {
+            if (!rec || !rec.data) return;
+            const safePayload = sanitizeConvoSnapshot(rec.data);
             for (const [sid, entry] of openStateStreams.entries()) {
-              if (entry.cascadeId === cascadeId && entry.sock?.readyState === 1) {
-                entry.sock._dispatchDirectMessage(JSON.stringify({ streamId: sid, type: 'data', payload: fresh }));
+              if (
+                entry.cascadeId === cascadeId &&
+                entry.sock?.readyState === 1 &&
+                rec.updatedAt > (entry.lastLiveAt || 0)
+              ) {
+                entry.sock._dispatchDirectMessage(JSON.stringify({ streamId: sid, type: 'data', payload: safePayload }));
               }
             }
           })
           .catch(() => null);
         triggerConvoPrefetch(cascadeId);
       }
-      probeActiveSocket(1500, { timeoutMs: 200, prewarmStandby: true, cascadeId });
+      probeActiveSocket(1500, { timeoutMs: 600, prewarmStandby: true, cascadeId });
     };
 
     const trackControlSocket = (sock) => {
@@ -734,8 +957,25 @@
       clearProbeTimers();
       activeControlSocket = sock;
       lastInboundAt = Date.now();
+      const armBootWatchdog = () => {
+        if (sock.__agyGotInbound || sock.__agyBootWatchdog || sock.readyState !== 1) return;
+        sock.__agyBootWatchdog = nativeSetTimeout(() => {
+          sock.__agyBootWatchdog = 0;
+          if (activeControlSocket === sock && sock.readyState === 1 && !sock.__agyGotInbound) {
+            if (sock.extensions === 'webtransport-quic') {
+              window.__agyWtDisabled = true;
+              try { localStorage.setItem(WT_FAIL_KEY, String(Date.now() + 15 * 60 * 1000)); } catch {}
+            }
+            closeStaleSocket(sock);
+          }
+        }, 6000);
+      };
+      if (sock.readyState === 1) armBootWatchdog();
       sock.addEventListener('open', () => {
-        if (activeControlSocket === sock) lastInboundAt = Date.now();
+        if (activeControlSocket === sock) {
+          lastInboundAt = Date.now();
+          armBootWatchdog();
+        }
       }, { once: true });
       if (!sock.__agySendWrapped) {
         sock.__agySendWrapped = true;
@@ -761,25 +1001,47 @@
               if (data.includes('/JetboxSubscribeToSummaries')) {
                 flushDeferredSummaries();
               }
-              if (data.includes('/GetUserStatus')) {
+              let matchedBootUnary = null;
+              for (const state of bootUnaryStates.values()) {
+                if (data.includes(state.spec.match)) {
+                  matchedBootUnary = state;
+                  break;
+                }
+              }
+              if (matchedBootUnary) {
                 try {
                   const parsed = startParsed || JSON.parse(data);
                   const streamId = parsed?.streamId;
                   if (streamId && (!parsed.payload || Object.keys(parsed.payload).length === 0)) {
-                    let cachedUser = null;
-                    if (bootUserStatus && Date.now() - bootUserStatus.at < 15000) {
-                      cachedUser = bootUserStatus.payload;
-                      bootUserStatus = null;
-                    } else {
-                      cachedUser = agyIdbCache.getBoot('boot:userStatus');
+                    let cachedPayload = null;
+                    if (!matchedBootUnary.servedBoot) {
+                      if (matchedBootUnary.payload && Date.now() - matchedBootUnary.at < 15000) {
+                        cachedPayload = matchedBootUnary.payload;
+                        matchedBootUnary.payload = null;
+                      } else {
+                        cachedPayload = agyIdbCache.getBoot(matchedBootUnary.spec.idbKey);
+                      }
                     }
-                    if (cachedUser) {
+                    if (cachedPayload) {
+                      matchedBootUnary.servedBoot = true;
                       queueMicrotask(() => {
                         if (sock.readyState === 1) {
-                          sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: cachedUser }));
+                          sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: cachedPayload }));
                           sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'end', statusCode: 200 }));
                         }
                       });
+                      return;
+                    }
+                    if (
+                      !matchedBootUnary.servedBoot &&
+                      matchedBootUnary.inFlight &&
+                      matchedBootUnary.sock === sock &&
+                      !matchedBootUnary.adoptedId
+                    ) {
+                      matchedBootUnary.servedBoot = true;
+                      matchedBootUnary.adoptedId = streamId;
+                      streamAliases.set(matchedBootUnary.spec.preId, streamId);
+                      reverseAliases.set(streamId, matchedBootUnary.spec.preId);
                       return;
                     }
                   }
@@ -850,7 +1112,14 @@
                   const streamId = parsed?.streamId;
                   const cascadeId = parsed?.payload?.conversationId;
                   if (streamId && cascadeId) {
-                    openStateStreams.set(streamId, { cascadeId, sock });
+                    openStateStreams.set(streamId, {
+                      cascadeId,
+                      sock,
+                      frameCount: 0,
+                      lastLiveAt: 0,
+                      hasQueuedActivity: false,
+                      cacheValid: false,
+                    });
                     let adoptedPreId = null;
                     const boundsStart = parsed?.payload?.initialStepsPageBounds?.startIndex;
                     const stdBounds = !parsed?.payload?.initialStepsPageBounds || boundsStart === -50;
@@ -864,6 +1133,11 @@
                           }
                           streamAliases.set(pid, streamId);
                           reverseAliases.set(streamId, pid);
+                          const appSubId = parsed?.payload?.subscriberId;
+                          if (typeof appSubId === 'string' && appSubId) {
+                            info.appSubscriberId = appSubId;
+                            subscriberAliases.set(appSubId, pid);
+                          }
                           adoptedPreId = pid;
                           break;
                         }
@@ -875,9 +1149,11 @@
                       ? ramCached.payload
                       : agyIdbCache.getBoot('convo:' + cascadeId);
                     if (bootCached) {
+                      const safeBootCached = sanitizeConvoSnapshot(bootCached);
                       queueMicrotask(() => {
-                        if (sock.readyState === 1 && activeStateStreams.has(streamId)) {
-                          sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: bootCached }));
+                        const entry = activeStateStreams.get(streamId);
+                        if (sock.readyState === 1 && entry && !entry.captured) {
+                          sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: safeBootCached }));
                         }
                       });
                     } else {
@@ -885,15 +1161,38 @@
                         if (!idbCached || sock.readyState !== 1) return;
                         const entry = activeStateStreams.get(streamId);
                         if (entry && !entry.captured) {
-                          sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: idbCached }));
+                          sock._dispatchDirectMessage(JSON.stringify({ streamId, type: 'data', payload: sanitizeConvoSnapshot(idbCached) }));
                         }
                       });
                     }
                     if (adoptedPreId) return;
                   }
                 } catch {}
+              } else if (subscriberAliases.size > 0 && data.includes('"subscriberId"')) {
+                try {
+                  const parsed = startParsed || JSON.parse(data);
+                  const appSubId = parsed?.payload?.subscriberId;
+                  if (typeof appSubId === 'string' && subscriberAliases.has(appSubId)) {
+                    parsed.payload = { ...parsed.payload, subscriberId: subscriberAliases.get(appSubId) };
+                    probeActiveSocket(5000, { timeoutMs: 2000 });
+                    return sock._rawSend(JSON.stringify(parsed));
+                  }
+                } catch {}
+              } else if (
+                startParsed?.procedure &&
+                !READ_ONLY_RPC_RE.test(startParsed.procedure) &&
+                (startParsed?.payload?.cascadeId || startParsed?.payload?.conversationId)
+              ) {
+                const mutatedCid = startParsed.payload.cascadeId || startParsed.payload.conversationId;
+                invalidateConvoCache(mutatedCid);
+                for (const entry of openStateStreams.values()) {
+                  if (entry.cascadeId === mutatedCid) {
+                    entry.hasQueuedActivity = true;
+                    entry.cacheValid = false;
+                  }
+                }
               }
-              probeActiveSocket(4000, { timeoutMs: 450 });
+              probeActiveSocket(5000, { timeoutMs: 2000 });
             } else if (data.includes('"type":"cancel"')) {
               try {
                 const parsed = JSON.parse(data);
@@ -913,6 +1212,7 @@
                     if (prefetchStreams.has(preId)) {
                       const preInfo = prefetchStreams.get(preId);
                       if (preInfo?.timer) nativeClearTimeout(preInfo.timer);
+                      if (preInfo?.appSubscriberId) subscriberAliases.delete(preInfo.appSubscriberId);
                       prefetchStreams.delete(preId);
                     }
                     return sock._rawSend(JSON.stringify({ ...parsed, streamId: preId }));
