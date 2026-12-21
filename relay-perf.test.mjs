@@ -7,7 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 
-import { createFastUsageReader, injectMobileHead, shouldPatchSpaHtml } from './agy-web-relay.mjs';
+import { buildH2UpstreamHeaders, createFastUsageReader, injectMobileHead, shouldPatchSpaHtml } from './agy-web-relay.mjs';
 import { createConvoSnapshotCache } from './lib/convo-snapshot.mjs';
 import { getDiskCacheKey, pruneStaleDiskCache } from './lib/static-cache.mjs';
 import { MOBILE_CSS, MOBILE_JS, SW_JS } from './mobile-assets.mjs';
@@ -3616,6 +3616,54 @@ test('attachWebSocketBridge aborts hung upstream 101 handshake after handshakeTi
 
   await new Promise((r) => setTimeout(r, 90));
   assert.equal(cleanedUp, 1, 'hung WS handshake must invoke onCleanup after timeout');
+});
+
+test('Antigravity 2.42.0: buildH2UpstreamHeaders supports http/h2c scheme and injectMobileHead deduplicates ?v= preloads', () => {
+  const h2cHeaders = buildH2UpstreamHeaders(
+    {
+      method: 'POST',
+      url: '/exa.language_server_pb.LanguageServerService/StartCascade',
+      headers: {
+        origin: 'https://100.64.210.2:8421',
+        referer: 'https://100.64.210.2:8421/c/abc',
+      },
+    },
+    34897,
+    { forceIdentity: false, stripConditional: false, proto: 'http' },
+  );
+  assert.equal(h2cHeaders[':scheme'], 'http');
+  assert.equal(h2cHeaders[':authority'], '127.0.0.1:34897');
+  assert.equal(h2cHeaders.origin, 'http://127.0.0.1:34897');
+  assert.equal(h2cHeaders.referer, 'http://127.0.0.1:34897/c/abc');
+
+  const html242 =
+    '<!doctype html><html><head>' +
+    '<script>window.__APP_CONFIG__ = {"productName":"antigravity","csrfToken":"","appVersion":"2.42.0"};</script>' +
+    '<link rel="stylesheet" href="/jetbox.css?v=4374f81b" />' +
+    '<link rel="stylesheet" href="/compiled_tailwind.css?v=54483aac" />' +
+    '</head><body><div id="root"></div>' +
+    '<script defer src="/prism_bundle.js?v=87de4f69"></script>' +
+    '<script src="/main.js?v=99440909"></script>' +
+    '</body></html>';
+
+  // Cold start without relay assetVersions: preload preserves upstream ?v= hashes so browser never double-fetches.
+  const cold = injectMobileHead(html242, {}, { css: '#root{}', js: '' });
+  assert.ok(cold.includes('href="/jetbox.css?v=4374f81b"'));
+  assert.ok(cold.includes('href="/compiled_tailwind.css?v=54483aac"'));
+  assert.ok(cold.includes('as="script" href="/main.js?v=99440909"'));
+
+  // Warm cache with relay assetVersions: replaces upstream ?v= cleanly so preload and script/link match.
+  const warm = injectMobileHead(
+    html242,
+    { '/main.js': 'etagmain', '/jetbox.css': 'etagjb', '/compiled_tailwind.css': 'etagtw', '/prism_bundle.js': 'etagpr' },
+    { css: '#root{}', js: '' },
+  );
+  assert.ok(warm.includes('as="script" href="/main.js?v=etagmain"'));
+  assert.ok(warm.includes('src="/main.js?v=etagmain"'));
+  assert.ok(!warm.includes('?v=99440909'));
+  assert.ok(warm.includes('href="/jetbox.css?v=etagjb"'));
+  assert.ok(!warm.includes('?v=4374f81b'));
+  assert.ok(warm.includes('src="/prism_bundle.js?v=etagpr"'));
 });
 
 

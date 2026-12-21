@@ -277,9 +277,10 @@ async function main() {
             clientCacheControl.includes('no-cache') ||
             String(req.headers.pragma || '').toLowerCase().includes('no-cache'));
 
-        const resolveForwardTarget = (info, fallbackPort = 0) => ({
-          port: opts.targetPort > 0 ? opts.targetPort : info.port || fallbackPort,
-          csrfToken: info.csrfToken || '',
+        const resolveForwardTarget = (info, fallbackPort = 0, fallbackProto = 'https') => ({
+          port: opts.targetPort > 0 ? opts.targetPort : info?.port || fallbackPort,
+          proto: opts.targetPort > 0 ? 'https' : info?.port ? (info.proto === 'http' ? 'http' : 'https') : fallbackProto,
+          csrfToken: info?.csrfToken || '',
         });
         const initialTargetInfo = await upstream.getTargetInfo(forceTargetRefresh);
         const initialTarget = resolveForwardTarget(initialTargetInfo);
@@ -328,17 +329,24 @@ async function main() {
         const forward = (target, allowRetry) => {
           if (res.destroyed || res.writableEnded) return;
           const portToUse = target.port;
+          const protoToUse = target.proto === 'http' ? 'http' : 'https';
           let client;
           let upStream;
           try {
-            client = upstream.getH2Client(portToUse);
-            upStream = client.request(buildH2UpstreamHeaders(req, portToUse, isHtmlCandidate, isHtmlCandidate));
+            client = upstream.getH2Client(portToUse, protoToUse);
+            upStream = client.request(
+              buildH2UpstreamHeaders(req, portToUse, {
+                forceIdentity: isHtmlCandidate,
+                stripConditional: isHtmlCandidate,
+                proto: protoToUse,
+              }),
+            );
           } catch (err) {
             if (allowRetry && canRetryMethod) {
               if (client) upstream.dropH2Client(client);
               upstream.getTargetInfo(true)
                 .then((refreshedInfo) => {
-                  const nextTarget = resolveForwardTarget(refreshedInfo, portToUse);
+                  const nextTarget = resolveForwardTarget(refreshedInfo, portToUse, protoToUse);
                   if (nextTarget.port) forward(nextTarget, false);
                   else sendPlainError(res, 502, `Upstream error: ${err.message}`);
                 })
@@ -371,7 +379,7 @@ async function main() {
               if (!headersReceived && allowRetry && canRetryMethod) {
                 upstream.dropH2Client(client);
                 const refreshedInfo = await upstream.getTargetInfo(true);
-                const nextTarget = resolveForwardTarget(refreshedInfo, 0);
+                const nextTarget = resolveForwardTarget(refreshedInfo, 0, protoToUse);
                 if (nextTarget.port) {
                   forward(nextTarget, false);
                   return;
@@ -741,7 +749,10 @@ async function main() {
         });
       }
 
-      const detected = await upstream.getTargetPort(true);
+      const detectedInfo = await upstream.getTargetInfo(true);
+      const detectedPort = opts.targetPort > 0 ? opts.targetPort : detectedInfo?.port || 0;
+      const detectedProto = opts.targetPort > 0 ? 'https' : detectedInfo?.proto === 'http' ? 'http' : 'https';
+      const detectedVer = detectedInfo?.lsVersion ? ` (Antigravity ${detectedInfo.lsVersion})` : '';
       console.log(
         useH3Edge
           ? `Antigravity Local Relay listening on https://${bindIp}:${publicPort}/ (HTTP/3 QUIC + WebTransport + HTTP/2 + zstd/Brotli + PWA)`
@@ -749,8 +760,8 @@ async function main() {
       );
       console.log(`CA Setup Page: https://${bindIp}:${publicPort}/setup`);
       console.log(
-        detected
-          ? `Forwarding to local language_server on https://127.0.0.1:${detected}`
+        detectedPort
+          ? `Forwarding to local language_server on ${detectedProto}://127.0.0.1:${detectedPort}${detectedVer}`
           : 'Warning: no running language_server detected yet (will auto-discover on first request).',
       );
       if (auth.enabled) {
