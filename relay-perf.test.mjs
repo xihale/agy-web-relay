@@ -2914,7 +2914,7 @@ test('Antigravity 2.36.0: /symbols-icons static cache helpers, SW caching, boot 
   assert.ok(svgRespPromise, 'SW must intercept /symbols-icons/*.svg');
   const svgResp = await svgRespPromise;
   assert.equal(svgResp.status, 200);
-  const shellStore = cacheStores.get('agy-relay-shell-v16');
+  const shellStore = cacheStores.get('agy-relay-shell-v17');
   assert.ok(shellStore?.has('/symbols-icons/icons/files/yaml.svg'), 'valid SVG icon must be cached in SW');
 
   let htmlRespPromise = null;
@@ -3045,7 +3045,7 @@ test('Antigravity 2.39.0: caches worker/page bundles, guards text/html fallback,
   assert.equal(devResp.status, 200);
   await Promise.all(pendingWaitUntil.splice(0));
   assert.equal(assetStore?.has('/diff_worker.js?v=dev'), false);
-  const shellStore = cacheStores.get('agy-relay-shell-v16');
+  const shellStore = cacheStores.get('agy-relay-shell-v17');
   assert.ok(shellStore?.has('/diff_worker.js'));
 
   // 5. injectMobileHead preserves 2.39.0 anti-flash colorScheme script and places mobile CSS after upstream inline styles
@@ -3664,6 +3664,207 @@ test('Antigravity 2.42.0: buildH2UpstreamHeaders supports http/h2c scheme and in
   assert.ok(warm.includes('href="/jetbox.css?v=etagjb"'));
   assert.ok(!warm.includes('?v=4374f81b'));
   assert.ok(warm.includes('src="/prism_bundle.js?v=etagpr"'));
+});
+
+test('initMobileFileSheet long-pressing + button triggers direct image upload and suppresses trailing click', async () => {
+  const fs = await import('node:fs');
+  const fileSheetSrc = fs.readFileSync(new URL('./client/file-sheet.js', import.meta.url), 'utf8');
+
+  const docListeners = new Map();
+  const makeClassList = () => {
+    const s = new Set();
+    return {
+      add: (c) => s.add(c),
+      remove: (c) => s.delete(c),
+      contains: (c) => s.has(c),
+    };
+  };
+
+  let origClicks = 0;
+  const origClickRecord = [];
+  const fileInput = {
+    tagName: 'INPUT',
+    type: 'file',
+    attrs: new Map(),
+    listeners: new Map(),
+    hasAttribute(k) { return this.attrs.has(k); },
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    removeAttribute(k) { this.attrs.delete(k); },
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = this.listeners.get(type);
+      if (arr) this.listeners.set(type, arr.filter((f) => f !== fn));
+    },
+    dispatch(type) {
+      const arr = [...(this.listeners.get(type) || [])];
+      for (const fn of arr) fn({ type });
+    },
+  };
+
+  function HTMLInputElement() {}
+  HTMLInputElement.prototype.click = function () {
+    origClicks++;
+    origClickRecord.push({
+      accept: this.getAttribute?.('accept') ?? null,
+      capture: this.getAttribute?.('capture') ?? null,
+    });
+  };
+  function HTMLElement() {}
+  HTMLElement.prototype.focus = function () {};
+
+  const makeButton = ({ label = '', text = '', hasPlusSvg = false, inComposer = true } = {}) => {
+    const btn = {
+      tagName: 'BUTTON',
+      disabled: false,
+      textContent: text,
+      classList: makeClassList(),
+      getAttribute(k) {
+        if (k === 'aria-label') return label;
+        return null;
+      },
+      closest(sel) {
+        if (sel === 'button, [role="button"]') return btn;
+        return null;
+      },
+      contains(target) { return target === btn; },
+      querySelectorAll(sel) {
+        if (sel === 'svg' && hasPlusSvg) {
+          return [{
+            getAttribute(k) { return k === 'class' ? 'lucide lucide-plus' : null; },
+            querySelectorAll() { return []; },
+          }];
+        }
+        return [];
+      },
+      parentElement: inComposer ? composer : null,
+    };
+    return btn;
+  };
+
+  const composer = {
+    tagName: 'DIV',
+    parentElement: null,
+    querySelector(sel) {
+      if (sel.includes('textarea')) return { tagName: 'TEXTAREA' };
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'input[type="file"]') return [fileInput];
+      return [];
+    },
+  };
+
+  const body = { tagName: 'BODY', appendChild() {} };
+  const doc = {
+    body,
+    activeElement: null,
+    documentElement: { tagName: 'HTML' },
+    getElementById() { return null; },
+    querySelectorAll(sel) { return sel === 'input[type="file"]' ? [fileInput] : []; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+  const win = {
+    top: null,
+    matchMedia: () => ({ matches: true }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  win.top = win;
+
+  const sandbox = {
+    window: win,
+    document: doc,
+    navigator: { userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/130.0', vibrate() {} },
+    HTMLInputElement,
+    HTMLElement,
+    setTimeout,
+    clearTimeout,
+    Date,
+    Math,
+    requestAnimationFrame: (fn) => fn(),
+  };
+  vm.runInNewContext(`${fileSheetSrc}\ninitMobileFileSheet();`, sandbox);
+
+  const emitDoc = (type, ev) => {
+    for (const fn of docListeners.get(type) || []) fn(ev);
+  };
+
+  // 1. Excluded button ("New conversation") should NOT trigger image upload
+  const newChatBtn = makeButton({ label: 'New conversation', hasPlusSvg: true, inComposer: false });
+  emitDoc('pointerdown', { target: newChatBtn, pointerType: 'touch', pointerId: 1, clientX: 10, clientY: 10 });
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(origClicks, 0, 'New conversation button must not trigger image upload');
+
+  // 2. Quick tap (< 260ms) on + button should NOT trigger image upload
+  const plusBtn = makeButton({ label: 'Add context', hasPlusSvg: true });
+  emitDoc('pointerdown', { target: plusBtn, pointerType: 'touch', pointerId: 2, clientX: 10, clientY: 10 });
+  await new Promise((r) => setTimeout(r, 120));
+  emitDoc('pointerup', { type: 'pointerup', target: plusBtn, pointerId: 2 });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(origClicks, 0, 'Short tap must not trigger image upload');
+
+  // 3. Long press cancelled by movement > 10px
+  emitDoc('pointerdown', { target: plusBtn, pointerType: 'touch', pointerId: 3, clientX: 10, clientY: 10 });
+  emitDoc('pointermove', { target: plusBtn, pointerId: 3, clientX: 30, clientY: 10 });
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(origClicks, 0, 'Moved touch must cancel long press');
+
+  // 4. Long press on labeled + button triggers native input with accept="image/*" on release and suppresses trailing click
+  emitDoc('pointerdown', { target: plusBtn, pointerType: 'touch', pointerId: 4, clientX: 10, clientY: 10 });
+  await new Promise((r) => setTimeout(r, 320));
+  assert.equal(origClicks, 0, 'Long press should wait for pointerup user activation before opening picker');
+  emitDoc('pointerup', { type: 'pointerup', target: plusBtn, pointerId: 4 });
+  assert.equal(origClicks, 1, 'Long press release should call origInputClick once');
+  assert.deepEqual(origClickRecord[0], { accept: 'image/*', capture: null });
+
+  let prevented = false;
+  let stopped = false;
+  emitDoc('click', {
+    target: plusBtn,
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; },
+    stopImmediatePropagation() {},
+  });
+  assert.equal(prevented, true, 'Trailing click after long press must be prevented');
+  assert.equal(stopped, true, 'Trailing click after long press must stop propagation');
+
+  // After change event, original accept attribute should be restored (removed here since it was absent)
+  fileInput.dispatch('change');
+  assert.equal(fileInput.getAttribute('accept'), null, 'accept attribute must be restored after change');
+
+  // 5. Unlabeled SVG plus button inside composer also triggers image upload on release
+  const unlabeledPlusBtn = makeButton({ label: '', text: '', hasPlusSvg: true, inComposer: true });
+  emitDoc('pointerdown', { target: unlabeledPlusBtn, pointerType: 'touch', pointerId: 5, clientX: 10, clientY: 10 });
+  await new Promise((r) => setTimeout(r, 320));
+  emitDoc('pointerup', { type: 'pointerup', target: unlabeledPlusBtn, pointerId: 5 });
+  assert.equal(origClicks, 2, 'Unlabeled composer plus button should trigger image upload on long press release');
+  assert.deepEqual(origClickRecord[1], { accept: 'image/*', capture: null });
+  fileInput.dispatch('cancel');
+
+  // 6. Antigravity 2.42.0 exact button ([data-testid="chat-composer-attach"]) skips folder input (webkitdirectory property)
+  const folderInput = {
+    tagName: 'INPUT',
+    type: 'file',
+    webkitdirectory: true,
+    hasAttribute: () => false,
+    getAttribute: (k) => (k === 'data-testid' ? 'chat-composer-folder-input' : null),
+  };
+  composer.querySelectorAll = (sel) => (sel === 'input[type="file"]' ? [folderInput, fileInput] : []);
+  const exactBtn = makeButton({ label: '添加上下文', hasPlusSvg: false, inComposer: true });
+  exactBtn.closest = (sel) => (sel.includes('chat-composer-attach') ? exactBtn : null);
+  emitDoc('pointerdown', { target: exactBtn, pointerType: 'touch', pointerId: 6, clientX: 10, clientY: 10 });
+  await new Promise((r) => setTimeout(r, 320));
+  emitDoc('pointerup', { type: 'pointerup', target: exactBtn, pointerId: 6 });
+  assert.equal(origClicks, 3, 'Exact chat-composer-attach button should trigger image upload on long press release');
+  assert.deepEqual(origClickRecord[2], { accept: 'image/*', capture: null });
+  fileInput.dispatch('change');
 });
 
 

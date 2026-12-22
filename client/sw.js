@@ -1,4 +1,4 @@
-const CACHE_NAME = 'agy-relay-shell-v16';
+const CACHE_NAME = 'agy-relay-shell-v20';
 const ASSET_CACHE_NAME = 'agy-relay-assets-v1';
 const APP_SHELL_KEY = '/__agy_app_shell';
 const CONVO_IDB_NAME = 'agy-relay-cache-v1';

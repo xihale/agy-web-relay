@@ -249,6 +249,400 @@
       });
     };
 
+    // Short enough to feel snappy before Android's photo-picker launch latency,
+    // while still well above a normal tap (~80-150ms).
+    const LONG_PRESS_MS = 260;
+    const LONG_PRESS_MOVE_PX = 10;
+    const isIOS =
+      /iPhone|iPad|iPod/i.test(navigator.userAgent || '') ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const EXCLUDE_LABEL_RE =
+      /new\s*(chat|convo|conversation|tab|window|project|workspace|folder|file)|zoom|scale|increment|新建|新对话|放大|增加/;
+    const STRONG_ADD_LABEL_RE =
+      /\b(add\s*(context|file|files|image|images|photo|photos|media|attachment|attachments)|attach|attachment|upload)\b|添加(上下文|文件|图片|附件)|上传|附件/;
+    const GENERIC_ADD_LABEL_RE = /^(add|insert|plus|添加|插入)$/i;
+
+    const findComposerEditable = (el) => {
+      let cur = el;
+      for (let depth = 0; depth < 7 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+        const editable = cur.querySelector?.(
+          'textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]',
+        );
+        if (editable) return editable;
+        cur = cur.parentElement;
+      }
+      return null;
+    };
+
+    const hasPlusSvg = (btn) => {
+      const svgs = btn.querySelectorAll?.('svg');
+      if (!svgs || svgs.length === 0) return false;
+      for (let i = 0; i < svgs.length; i++) {
+        const svg = svgs[i];
+        const cls = (svg.getAttribute('class') || '').toLowerCase();
+        const dataIcon = (svg.getAttribute('data-icon') || svg.getAttribute('data-lucide') || '').toLowerCase();
+        if (cls.includes('lucide-plus') || cls.includes('icon-plus') || dataIcon === 'plus') return true;
+        const paths = svg.querySelectorAll?.('path, line');
+        if (paths && paths.length >= 1 && paths.length <= 2) {
+          let combined = '';
+          for (let j = 0; j < paths.length; j++) {
+            const p = paths[j];
+            if (p.tagName.toLowerCase() === 'path') {
+              combined += ' ' + (p.getAttribute('d') || '');
+            } else {
+              combined += ' L' + (p.getAttribute('x1') || '') + ',' + (p.getAttribute('y1') || '') +
+                ',' + (p.getAttribute('x2') || '') + ',' + (p.getAttribute('y2') || '');
+            }
+          }
+          // Standard 24x24 / 16x16 / 20x20 centered cross paths (e.g. M5 12h14 M12 5v14)
+          if (
+            /M\s*5\s*,?\s*12\s*[hH]\s*14/.test(combined) && /M\s*12\s*,?\s*5\s*[vV]\s*14/.test(combined) ||
+            /M\s*12\s*,?\s*5\s*[vV]\s*14/.test(combined) && /M\s*5\s*,?\s*12\s*[hH]\s*14/.test(combined) ||
+            /M\s*12\s*,?\s*4\s*[vV]\s*16/.test(combined) && /M\s*4\s*,?\s*12\s*[hH]\s*16/.test(combined) ||
+            /M\s*8\s*,?\s*3\s*[vV]\s*10/.test(combined) && /M\s*3\s*,?\s*8\s*[hH]\s*10/.test(combined)
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const findPlusButton = (target) => {
+      if (!target || typeof target.closest !== 'function') return null;
+      const direct = target.closest(
+        '[data-testid="chat-composer-attach"], [data-testid="chat-composer-attach-wrapper"] button, [data-testid="chat-composer-attach-wrapper"] [role="button"]',
+      );
+      if (direct) {
+        if (direct.disabled || direct.getAttribute?.('aria-disabled') === 'true') return null;
+        return direct;
+      }
+      const btn = target.closest('button, [role="button"]');
+      if (!btn || btn.disabled || btn.getAttribute?.('aria-disabled') === 'true') return null;
+      if (btn.closest?.('#agy-relay-file-sheet-backdrop, #agy-relay-net-banner, #agy-relay-push-banner')) {
+        return null;
+      }
+      const label = ((btn.getAttribute?.('aria-label') || '') + ' ' + (btn.getAttribute?.('title') || ''))
+        .trim()
+        .toLowerCase();
+      if (label && EXCLUDE_LABEL_RE.test(label)) return null;
+      if (label && STRONG_ADD_LABEL_RE.test(label)) return btn;
+
+      const text = (btn.textContent || '').trim();
+      const looksLikePlus =
+        text === '+' ||
+        text === '＋' ||
+        GENERIC_ADD_LABEL_RE.test(label) ||
+        (!text && hasPlusSvg(btn));
+      if (!looksLikePlus) return null;
+      if (btn.closest?.('nav, aside')) return null;
+      if (findComposerEditable(btn)) return btn;
+      return null;
+    };
+
+    const findFileInputForButton = (btn) => {
+      const isUsable = (el) => {
+        if (!el || el.tagName !== 'INPUT' || el.type !== 'file') return false;
+        if (el.webkitdirectory || el.hasAttribute('webkitdirectory')) return false;
+        if (el.getAttribute('data-testid') === 'chat-composer-folder-input') return false;
+        const acc = (el.getAttribute('accept') || '').trim().toLowerCase();
+        return !acc || acc === '*/*' || acc.includes('image');
+      };
+      let cur = btn;
+      for (let depth = 0; depth < 7 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+        const inputs = cur.querySelectorAll?.('input[type="file"]');
+        if (inputs && inputs.length > 0) {
+          for (let i = 0; i < inputs.length; i++) {
+            if (isUsable(inputs[i])) return inputs[i];
+          }
+        }
+        cur = cur.parentElement;
+      }
+      const all = document.querySelectorAll?.('input[type="file"]');
+      if (all && all.length > 0) {
+        const usable = [];
+        for (let i = 0; i < all.length; i++) {
+          if (isUsable(all[i])) usable.push(all[i]);
+        }
+        if (usable.length === 1) return usable[0];
+      }
+      return null;
+    };
+
+    const pickImagesWithInput = (input) => {
+      const prevAccept = input.getAttribute('accept');
+      const prevCapture = input.getAttribute('capture');
+      const restoreAttrs = () => {
+        if (prevAccept === null) input.removeAttribute('accept');
+        else input.setAttribute('accept', prevAccept);
+        if (prevCapture === null) input.removeAttribute('capture');
+        else input.setAttribute('capture', prevCapture);
+      };
+      const cleanup = () => {
+        input.removeEventListener('change', cleanup);
+        input.removeEventListener('cancel', cleanup);
+        window.removeEventListener('focus', onWinFocus);
+        armFocusSuppression(450);
+        restoreAttrs();
+      };
+      const onWinFocus = () => {
+        armFocusSuppression(550);
+        setTimeout(cleanup, 600);
+      };
+      input.setAttribute('accept', 'image/*');
+      input.removeAttribute('capture');
+      input.addEventListener('change', cleanup, { once: true });
+      input.addEventListener('cancel', cleanup, { once: true });
+      window.addEventListener('focus', onWinFocus, { once: true });
+      armFocusSuppression(900);
+      origInputClick.call(input);
+    };
+
+    const pickImagesViaPasteFallback = (btn) => {
+      if (!document.body) return;
+      const temp = document.createElement('input');
+      temp.type = 'file';
+      temp.accept = 'image/*';
+      temp.multiple = true;
+      temp.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;';
+      document.body.appendChild(temp);
+
+      const removeTemp = () => {
+        temp.removeEventListener('change', onChange);
+        temp.removeEventListener('cancel', onCancel);
+        window.removeEventListener('focus', onWinFocus);
+        try { temp.remove(); } catch {}
+      };
+      const onCancel = () => {
+        armFocusSuppression(450);
+        removeTemp();
+      };
+      const onWinFocus = () => {
+        armFocusSuppression(550);
+        setTimeout(removeTemp, 600);
+      };
+      const onChange = () => {
+        const files = temp.files ? Array.from(temp.files) : [];
+        if (files.length > 0) {
+          try {
+            const target = findComposerEditable(btn) || document.querySelector?.('textarea, [contenteditable="true"], [role="textbox"]');
+            if (target && typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
+              const dt = new DataTransfer();
+              for (const f of files) dt.items.add(f);
+              const pasteEvent = new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dt,
+              });
+              target.dispatchEvent(pasteEvent);
+            }
+          } catch {}
+        }
+        removeTemp();
+      };
+
+      temp.addEventListener('change', onChange, { once: true });
+      temp.addEventListener('cancel', onCancel, { once: true });
+      window.addEventListener('focus', onWinFocus, { once: true });
+      armFocusSuppression(900);
+      origInputClick.call(temp);
+    };
+
+    const triggerDirectImageUpload = (btn) => {
+      const existingInput = findFileInputForButton(btn);
+      if (existingInput) {
+        pickImagesWithInput(existingInput);
+        return;
+      }
+      pickImagesViaPasteFallback(btn);
+    };
+
+    let lpTimer = null;
+    let lpBtn = null;
+    let lpPointerId = null;
+    let lpStartX = 0;
+    let lpStartY = 0;
+    let lpReady = false;
+    let lpFired = false;
+    let lpSuppressClickUntil = 0;
+    let lpSuppressBtn = null;
+    let touchBtn = null;
+    let touchId = null;
+    let touchStartX = 0;
+    let touchStartY = 0;
+    let touchMoved = false;
+    let touchLongPressed = false;
+
+    const resetLongPress = () => {
+      if (lpTimer) {
+        clearTimeout(lpTimer);
+        lpTimer = null;
+      }
+      if (lpBtn) {
+        lpBtn.classList?.remove('agy-relay-lp-ready');
+      }
+      lpBtn = null;
+      lpPointerId = null;
+      lpReady = false;
+      lpFired = false;
+    };
+
+    document.addEventListener(
+      'pointerdown',
+      (ev) => {
+        try {
+          if (isFileSheetOpen) return;
+          if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+          const btn = findPlusButton(ev.target);
+          if (!btn) return;
+          resetLongPress();
+          lpBtn = btn;
+          lpPointerId = typeof ev.pointerId === 'number' ? ev.pointerId : null;
+          lpStartX = ev.clientX || 0;
+          lpStartY = ev.clientY || 0;
+          lpTimer = setTimeout(() => {
+            lpTimer = null;
+            if (!lpBtn) return;
+            lpReady = true;
+            touchLongPressed = true;
+            lpSuppressBtn = lpBtn;
+            lpSuppressClickUntil = Date.now() + 950;
+            lpBtn.classList?.add('agy-relay-lp-ready');
+            try { navigator.vibrate?.(12); } catch {}
+            // Defer triggerDirectImageUpload to pointerup so both Android Chrome
+            // and iOS Safari have fresh transient user activation for <input type="file">.
+          }, LONG_PRESS_MS);
+        } catch {}
+      },
+      { capture: true, passive: true },
+    );
+
+    document.addEventListener(
+      'pointermove',
+      (ev) => {
+        if (!lpBtn || lpReady) return;
+        if (lpPointerId !== null && ev.pointerId !== lpPointerId) return;
+        if (Math.hypot((ev.clientX || 0) - lpStartX, (ev.clientY || 0) - lpStartY) > LONG_PRESS_MOVE_PX) {
+          resetLongPress();
+        }
+      },
+      { capture: true, passive: true },
+    );
+
+    const onPointerEnd = (ev) => {
+      if (!lpBtn) return;
+      if (lpPointerId !== null && typeof ev.pointerId === 'number' && ev.pointerId !== lpPointerId) return;
+      if (ev.type === 'pointerup' && lpReady && !lpFired) {
+        const targetBtn = lpBtn;
+        lpFired = true;
+        lpSuppressBtn = targetBtn;
+        lpSuppressClickUntil = Date.now() + 700;
+        resetLongPress();
+        triggerDirectImageUpload(targetBtn);
+        return;
+      }
+      resetLongPress();
+    };
+    document.addEventListener('pointerup', onPointerEnd, { capture: true, passive: true });
+    document.addEventListener('pointercancel', onPointerEnd, { capture: true, passive: true });
+
+    document.addEventListener(
+      'contextmenu',
+      (ev) => {
+        if (
+          (lpBtn && ev.target && lpBtn.contains(ev.target)) ||
+          (Date.now() < lpSuppressClickUntil && lpSuppressBtn && ev.target && lpSuppressBtn.contains(ev.target))
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      },
+      true,
+    );
+
+    if (!isIOS) {
+      // Prevent Android Chrome's native GestureDetector long-press haptic from
+      // firing alongside navigator.vibrate(12), then synthesize tap click on touchend.
+      document.addEventListener(
+        'touchstart',
+        (ev) => {
+          try {
+            if (isFileSheetOpen || !ev.touches || ev.touches.length !== 1) return;
+            const btn = findPlusButton(ev.target);
+            if (!btn) return;
+            if (ev.cancelable) ev.preventDefault();
+            const t = ev.touches[0];
+            touchBtn = btn;
+            touchId = t.identifier;
+            touchStartX = t.clientX || 0;
+            touchStartY = t.clientY || 0;
+            touchMoved = false;
+            touchLongPressed = false;
+          } catch {}
+        },
+        { capture: true, passive: false },
+      );
+
+      document.addEventListener(
+        'touchmove',
+        (ev) => {
+          if (!touchBtn || touchMoved || !ev.touches) return;
+          for (let i = 0; i < ev.touches.length; i++) {
+            const t = ev.touches[i];
+            if (t.identifier === touchId) {
+              if (Math.hypot((t.clientX || 0) - touchStartX, (t.clientY || 0) - touchStartY) > LONG_PRESS_MOVE_PX) {
+                touchMoved = true;
+              }
+              return;
+            }
+          }
+        },
+        { capture: true, passive: true },
+      );
+
+      const onTouchEnd = (ev) => {
+        if (!touchBtn) return;
+        const targetBtn = touchBtn;
+        const moved = touchMoved;
+        const longPressed = touchLongPressed;
+        touchBtn = null;
+        touchId = null;
+        touchMoved = false;
+        touchLongPressed = false;
+        if (
+          ev.type === 'touchend' &&
+          !moved &&
+          !longPressed &&
+          !(Date.now() < lpSuppressClickUntil && lpSuppressBtn === targetBtn)
+        ) {
+          lpSuppressBtn = targetBtn;
+          lpSuppressClickUntil = Date.now() + 450;
+          try { targetBtn.click(); } catch {}
+        }
+      };
+      document.addEventListener('touchend', onTouchEnd, { capture: true, passive: true });
+      document.addEventListener('touchcancel', onTouchEnd, { capture: true, passive: true });
+    }
+
+    document.addEventListener(
+      'click',
+      (ev) => {
+        if (
+          ev.isTrusted !== false &&
+          Date.now() < lpSuppressClickUntil &&
+          lpSuppressBtn &&
+          (!ev.target || lpSuppressBtn.contains(ev.target))
+        ) {
+          lpSuppressClickUntil = 0;
+          lpSuppressBtn = null;
+          ev.preventDefault();
+          ev.stopPropagation();
+          ev.stopImmediatePropagation?.();
+        }
+      },
+      true,
+    );
+
     HTMLInputElement.prototype.click = function(...args) {
       try {
         if (this && this.type === 'file') {

@@ -299,3 +299,16 @@ html[style*="color-scheme: dark"] #root:empty::before {
   color: var(--foreground, #cccccc);
   outline: none;
 }
+[data-testid="chat-composer-attach"],
+[data-testid="chat-composer-attach-wrapper"] button,
+[data-testid="chat-composer-attach-wrapper"] [role="button"] {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.agy-relay-lp-ready {
+  transform: scale(0.92);
+  opacity: 0.75;
+  transition: transform 120ms ease, opacity 120ms ease !important;
+}
